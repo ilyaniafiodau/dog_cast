@@ -1,0 +1,323 @@
+"""Finger-as-cursor demo: pin goals on a projected map with a mouse-like hand cursor.
+
+The "projection" window (the map between four markers) goes on the projector. The camera
+sees the projected map and the hand; a pinch pins a goal, reported in map pixels.
+
+Usage: finger_cursor.py [--camera N] [--list] [--map IMAGE]
+Keys: q/ESC quit, f fullscreen projection, m mirror, n next camera.
+Gestures: point=move, pinch=pin goal, fist=freeze cursor, palm=STOP (clear), thumbs-up=CONFIRM.
+"""
+import argparse
+import math
+import os
+import subprocess
+import threading
+import time
+
+import cv2
+import numpy as np
+import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
+
+import gestures as G
+from projected_map import ProjectedMap, warp
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODEL = os.path.join(HERE, "hand_landmarker.task")
+UI_W = 1280  # overlay sizes are given for a frame this wide and scaled to the real one
+FONT = cv2.FONT_HERSHEY_SIMPLEX
+# Central region of the camera image that maps to the whole camera image.
+ACTIVE = (0.2, 0.15, 0.8, 0.75)  # x0, y0, x1, y1 (normalized)
+INDEX_TIP = 8
+HAND_CONNECTIONS = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
+                    (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15),
+                    (15, 16), (13, 17), (17, 18), (18, 19), (19, 20), (0, 17)]
+
+
+class OneEuro:
+    """One Euro filter: smooth when slow, responsive when fast."""
+
+    def __init__(self, min_cutoff=1.5, beta=0.02, d_cutoff=1.0):
+        self.min_cutoff, self.beta, self.d_cutoff = min_cutoff, beta, d_cutoff
+        self.x = self.dx = self.t = None
+
+    @staticmethod
+    def _alpha(cutoff, dt):
+        tau = 1.0 / (2 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def __call__(self, x, t):
+        if self.t is None:
+            self.x, self.dx, self.t = x, np.zeros_like(x), t
+            return x
+        dt = max(t - self.t, 1e-3)
+        self.t = t
+        a_d = self._alpha(self.d_cutoff, dt)
+        self.dx = a_d * (x - self.x) / dt + (1 - a_d) * self.dx
+        cutoff = self.min_cutoff + self.beta * float(np.linalg.norm(self.dx))
+        a = self._alpha(cutoff, dt)
+        self.x = a * x + (1 - a) * self.x
+        return self.x
+
+
+def list_cameras(max_index=10):
+    """Return indices of cameras that can actually deliver a frame."""
+    found = []
+    for i in range(max_index):
+        cap = cv2.VideoCapture(i)
+        if cap.isOpened() and cap.read()[0]:
+            found.append(i)
+        cap.release()
+    return found
+
+
+def open_camera(index):
+    cap = cv2.VideoCapture(index)
+    if not cap.isOpened():
+        return None
+    # MJPG is much faster than the default YUYV over USB (10 fps -> 30 fps at 720p);
+    # stale frames are avoided by LatestFrame (BUFFERSIZE=1 halves the fps on V4L2).
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    # Webcams drop to ~15 fps in dim light when this is on (Linux/V4L2 only).
+    try:
+        subprocess.run(["v4l2-ctl", "-d", f"/dev/video{index}", "-c",
+                        "exposure_dynamic_framerate=0"], capture_output=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return LatestFrame(cap)
+
+
+class LatestFrame:
+    """Reads the camera in a thread so read() always returns the newest frame."""
+
+    def __init__(self, cap):
+        self.cap, self.frame, self.stamp, self.seen = cap, None, 0, 0
+        self.lock, self.running = threading.Lock(), True
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while self.running:
+            ok, f = self.cap.read()
+            if ok:
+                with self.lock:
+                    self.frame, self.stamp = f, self.stamp + 1
+
+    def read(self):
+        while self.running:
+            with self.lock:
+                if self.stamp != self.seen:
+                    self.seen = self.stamp
+                    return True, self.frame.copy()
+            time.sleep(0.001)
+        return False, None
+
+    def release(self):
+        self.running = False
+        time.sleep(0.05)
+        self.cap.release()
+
+
+GESTURE_COLOR = {G.POINT: (0, 0, 255), G.PINCH: (0, 255, 255), G.FIST: (255, 160, 0),
+                 G.PALM: (0, 0, 255), G.THUMBS_UP: (0, 255, 0), G.NONE: (160, 160, 160)}
+
+
+def px(v, k):
+    """A size given for a UI_W-wide image -> pixels on an image k times as wide (at least 1)."""
+    return max(1, round(v * k))
+
+
+def draw_pin(img, xy, k):
+    p = round(xy[0]), round(xy[1])
+    cv2.drawMarker(img, p, (0, 255, 255), cv2.MARKER_TILTED_CROSS, px(28, k), px(3, k))
+    cv2.circle(img, p, px(14, k), (0, 255, 255), px(2, k))
+
+
+def draw_cursor(img, xy, color, pinching, k):
+    p = round(xy[0]), round(xy[1])
+    radius = px(12 if pinching else 18, k)
+    cv2.circle(img, p, radius, color, -1)
+    cv2.circle(img, p, radius + px(8, k), (255, 255, 255), px(2, k))
+
+
+def load_map(path):
+    """The map image to project; a labelled grid stands in until a real one is given."""
+    if path:
+        img = cv2.imread(path)
+        if img is None:
+            raise SystemExit(f"Cannot read map image: {path}")
+        return img
+    img = np.full((600, 800, 3), 255, np.uint8)
+    img[::50] = img[:, ::50] = 180
+    cv2.putText(img, "placeholder map", (220, 320), FONT, 1.5, (0, 0, 0), 3)
+    return img
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+    ap.add_argument("--list", action="store_true", help="list working cameras and exit")
+    ap.add_argument("--map", help="map image to project (default: a placeholder grid)")
+    args = ap.parse_args()
+    if args.list:
+        print("Working cameras:", list_cameras() or "none")
+        return
+    if not os.path.exists(MODEL):
+        raise SystemExit(f"Missing model file: {MODEL}")
+    options = vision.HandLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=MODEL),
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=1,
+    )
+    landmarker = vision.HandLandmarker.create_from_options(options)
+
+    cam_index = args.camera
+    cap = open_camera(cam_index)
+    if cap is None:
+        raise SystemExit(f"Cannot open camera {cam_index}. Try --list.")
+    cameras = list_cameras()
+    print("Working cameras:", cameras, "| using", cam_index)
+
+    pm = ProjectedMap(load_map(args.map))
+    cv2.namedWindow("camera", cv2.WINDOW_NORMAL)
+    cv2.namedWindow("projection", cv2.WINDOW_NORMAL)  # drag onto the projector, then press f
+
+    filt = OneEuro()
+    tracker = G.GestureTracker()
+    gesture, pins, toast = G.NONE, [], ("", 0.0, (255, 255, 255))  # pins are map pixels
+    cursor = None  # camera-frame pixels; centred on the first frame
+    raw2map = None  # camera pixel -> map pixel; kept while a hand hides the markers
+    mirror, fullscreen = False, False
+    t0, last, fps = time.time(), time.time(), 0.0
+    x0, y0, x1, y1 = ACTIVE
+
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        h, w = frame.shape[:2]
+        s = w / UI_W  # overlay scale
+        found = pm.locate(frame)  # before mirroring: a mirrored marker is unreadable
+        map_seen = found is not None
+        if map_seen:
+            raw2map = found
+        cam2map = raw2map  # shown pixel -> map pixel
+        if mirror:
+            frame = cv2.flip(frame, 1)
+            if raw2map is not None:
+                cam2map = raw2map @ np.array([[-1, 0, w - 1], [0, 1, 0], [0, 0, 1.0]])
+        if cursor is None:
+            cursor = np.array([w / 2, h / 2])
+            cv2.resizeWindow("camera", UI_W, UI_W * h // w)
+        now = time.time()
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        res = landmarker.detect_for_video(
+            mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), int((now - t0) * 1000))
+
+        tracked = bool(res.hand_landmarks)
+        entered = False
+        if tracked:
+            lm = res.hand_landmarks[0]
+            pts = [(int(p.x * w), int(p.y * h)) for p in lm]
+            for a, b in HAND_CONNECTIONS:
+                cv2.line(frame, pts[a], pts[b], (0, 255, 0), 2)
+            cv2.circle(frame, pts[INDEX_TIP], px(10, s), (0, 0, 255), -1)
+            tip = lm[INDEX_TIP]
+            nx = np.clip((tip.x - x0) / (x1 - x0), 0, 1)
+            ny = np.clip((tip.y - y0) / (y1 - y0), 0, 1)
+            gesture, entered = tracker.update(G.classify(lm))
+            if gesture in (G.POINT, G.PINCH):  # fist freezes the cursor (clutch)
+                # filtered in UI_W units so the tuning holds at any camera resolution
+                cursor = filt(np.array([nx * (w - 1), ny * (h - 1)]) / s, now) * s
+            else:
+                filt.t = None
+        else:
+            filt.t = None  # re-init filter when hand reappears
+            gesture = G.NONE
+            tracker.update(G.NONE)
+
+        uv = warp(cam2map, [cursor])[0] if cam2map is not None else None  # cursor in map pixels
+        on_map = uv is not None and pm.inside(uv)
+        if entered:
+            if gesture == G.PINCH:
+                if on_map:
+                    pins.append((float(uv[0]), float(uv[1])))
+                    toast = (f"GOAL PINNED map px ({uv[0]:.0f}, {uv[1]:.0f})", now, (0, 255, 255))
+                else:
+                    toast = ("NO MAP IN VIEW" if uv is None else "OUTSIDE THE MAP",
+                             now, (0, 0, 255))
+            elif gesture == G.PALM:
+                pins.clear()
+                toast = ("STOP - cleared", now, (0, 0, 255))
+            elif gesture == G.THUMBS_UP:
+                toast = (f"CONFIRMED {len(pins)} goal(s)" if pins else "NO GOAL TO CONFIRM",
+                         now, (0, 255, 0))
+                print("goals (map px):", [(round(u, 1), round(v, 1)) for u, v in pins])
+            print("gesture:", gesture)
+
+        cv2.rectangle(frame, (int(x0 * w), int(y0 * h)), (int(x1 * w), int(y1 * h)),
+                      (255, 200, 0), 2)
+
+        fps = 0.9 * fps + 0.1 / max(now - last, 1e-3)
+        last = now
+
+        # Camera view: the recognised map outline, the pins and the cursor, in camera pixels.
+        color = GESTURE_COLOR[gesture] if tracked else (120, 120, 120)
+        if cam2map is not None:
+            map2cam = np.linalg.inv(cam2map)
+            outline = warp(map2cam, [(0, 0), (pm.w, 0), (pm.w, pm.h), (0, pm.h)])
+            cv2.polylines(frame, [np.int32(outline)], True,
+                          (0, 255, 0) if map_seen else (0, 165, 255), px(3, s))
+            for xy in warp(map2cam, pins):
+                draw_pin(frame, xy, s)
+        draw_cursor(frame, cursor, color, gesture == G.PINCH, s)
+        cv2.putText(frame, f"FPS {fps:.0f}  {'tracking' if tracked else 'no hand'}",
+                    (px(20, s), px(40, s)), FONT, 0.9 * s, (255, 255, 255), px(2, s))
+        cv2.putText(frame, f"Gesture: {gesture}", (px(20, s), px(80, s)), FONT, 0.9 * s, color,
+                    px(2, s))
+        map_state = "tracking" if map_seen else "held" if raw2map is not None else "not found"
+        cv2.putText(frame, f"Map: {map_state}", (px(20, s), px(120, s)), FONT, 0.9 * s,
+                    (255, 255, 255), px(2, s))
+        if now - toast[1] < 1.5:
+            cv2.putText(frame, toast[0], (px(20, s), h - px(30, s)), FONT, 1.1 * s, toast[2],
+                        px(3, s))
+        if now - toast[1] < 0.25:  # brief flash border on every action
+            cv2.rectangle(frame, (0, 0), (w - 1, h - 1), toast[2], px(8, s))
+
+        # Projector view: the map and markers, plus the pins and the cursor when it is on the map.
+        proj = pm.canvas.copy()
+        k = proj.shape[1] / UI_W
+        for xy in warp(pm.from_map, pins):
+            draw_pin(proj, xy, k)
+        if on_map:
+            draw_cursor(proj, warp(pm.from_map, [uv])[0], color, gesture == G.PINCH, k)
+
+        cv2.imshow("camera", frame)
+        cv2.imshow("projection", proj)
+        key = cv2.waitKey(1) & 0xFF
+        if key in (ord("q"), 27):
+            break
+        if key == ord("n") and len(cameras) > 1:
+            nxt = cameras[(cameras.index(cam_index) + 1) % len(cameras)] \
+                if cam_index in cameras else cameras[0]
+            new = open_camera(nxt)
+            if new is not None:
+                cap.release()
+                cap, cam_index = new, nxt
+                cursor = raw2map = None  # the old camera's pixels mean nothing in the new one
+                print("Switched to camera", cam_index)
+        if key == ord("m"):
+            mirror = not mirror
+        if key == ord("f"):
+            fullscreen = not fullscreen
+            cv2.setWindowProperty("projection", cv2.WND_PROP_FULLSCREEN,
+                                  cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL)
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
