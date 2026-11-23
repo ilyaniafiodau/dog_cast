@@ -1,11 +1,11 @@
 """Finger-as-cursor demo: pin goals on a projected map with a mouse-like hand cursor.
 
-The "projection" window (the map between four markers) goes on the projector. The camera
-sees the projected map and the hand; a pinch pins a goal, reported in map pixels.
+The "projection" window (the map between four markers) goes on the projector. Hold your
+index fingertip steady over a map location for five seconds to pin a goal in map pixels.
 
 Usage: finger_cursor.py [--camera N] [--list] [--map IMAGE]
 Keys: q/ESC quit, f fullscreen projection, m mirror, n next camera.
-Gestures: point=move, pinch=pin goal, fist=freeze cursor, palm=STOP (clear), thumbs-up=CONFIRM.
+Gestures: point=move, fist=freeze cursor, four fingers with thumb tucked=clear, thumbs-up=confirm.
 """
 import argparse
 import math
@@ -30,6 +30,8 @@ FONT = cv2.FONT_HERSHEY_SIMPLEX
 # Central region of the camera image that maps to the whole camera image.
 ACTIVE = (0.2, 0.15, 0.8, 0.75)  # x0, y0, x1, y1 (normalized)
 INDEX_TIP = 8
+DWELL_SECONDS = 5.0
+DWELL_RADIUS = 16  # fingertip movement tolerance in camera pixels at UI_W width
 HAND_CONNECTIONS = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
                     (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15),
                     (15, 16), (13, 17), (17, 18), (18, 19), (19, 20), (0, 17)]
@@ -59,6 +61,31 @@ class OneEuro:
         a = self._alpha(cutoff, dt)
         self.x = a * x + (1 - a) * self.x
         return self.x
+
+
+class DwellTracker:
+    """Track pointing progress and trigger once per steady hold."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.anchor = self.started = None
+        self.progress = 0.0
+
+    def update(self, fingertip, now):
+        """Return the fraction of the hold elapsed and whether it just completed."""
+        if fingertip is None:
+            self.reset()
+            return 0.0, False
+        if self.anchor is None or math.dist(fingertip, self.anchor) > DWELL_RADIUS:
+            self.anchor = fingertip
+            self.started = now
+            self.progress = 0.0
+        progress = min((now - self.started) / DWELL_SECONDS, 1.0)
+        completed = self.progress < 1.0 and progress == 1.0
+        self.progress = progress
+        return progress, completed
 
 
 def list_cameras(max_index=10):
@@ -120,8 +147,8 @@ class LatestFrame:
         self.cap.release()
 
 
-GESTURE_COLOR = {G.POINT: (0, 0, 255), G.PINCH: (0, 255, 255), G.FIST: (255, 160, 0),
-                 G.PALM: (0, 0, 255), G.THUMBS_UP: (0, 255, 0), G.NONE: (160, 160, 160)}
+GESTURE_COLOR = {G.POINT: (0, 0, 255), G.FIST: (255, 160, 0), G.FOUR_FINGERS: (0, 0, 255),
+                 G.THUMBS_UP: (0, 255, 0), G.NONE: (160, 160, 160)}
 
 
 def px(v, k):
@@ -135,11 +162,13 @@ def draw_pin(img, xy, k):
     cv2.circle(img, p, px(14, k), (0, 255, 255), px(2, k))
 
 
-def draw_cursor(img, xy, color, pinching, k):
+def draw_cursor(img, xy, color, progress, k):
     p = round(xy[0]), round(xy[1])
-    radius = px(12 if pinching else 18, k)
-    cv2.circle(img, p, radius, color, -1)
-    cv2.circle(img, p, radius + px(8, k), (255, 255, 255), px(2, k))
+    cv2.circle(img, p, px(18, k), color, -1)
+    cv2.circle(img, p, px(26, k), (255, 255, 255), px(2, k))
+    if progress > 0:
+        radius = px(32, k)
+        cv2.ellipse(img, p, (radius, radius), -90, 0, 360 * progress, (0, 255, 255), px(4, k))
 
 
 def load_map(path):
@@ -186,11 +215,13 @@ def main():
 
     filt = OneEuro()
     tracker = G.GestureTracker()
+    dwell = DwellTracker()
     gesture, pins, toast = G.NONE, [], ("", 0.0, (255, 255, 255))  # pins are map pixels
     cursor = None  # camera-frame pixels; centred on the first frame
     raw2map = None  # camera pixel -> map pixel; kept while a hand hides the markers
     mirror, fullscreen = False, False
-    t0, last, fps = time.time(), time.time(), 0.0
+    t0 = last = time.monotonic()
+    fps = 0.0
     x0, y0, x1, y1 = ACTIVE
 
     while True:
@@ -211,13 +242,14 @@ def main():
         if cursor is None:
             cursor = np.array([w / 2, h / 2])
             cv2.resizeWindow("camera", UI_W, UI_W * h // w)
-        now = time.time()
+        now = time.monotonic()
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         res = landmarker.detect_for_video(
             mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), int((now - t0) * 1000))
 
         tracked = bool(res.hand_landmarks)
         entered = False
+        pointing_tip = None
         if tracked:
             lm = res.hand_landmarks[0]
             pts = [(int(p.x * w), int(p.y * h)) for p in lm]
@@ -227,10 +259,14 @@ def main():
             tip = lm[INDEX_TIP]
             nx = np.clip((tip.x - x0) / (x1 - x0), 0, 1)
             ny = np.clip((tip.y - y0) / (y1 - y0), 0, 1)
-            gesture, entered = tracker.update(G.classify(lm))
-            if gesture in (G.POINT, G.PINCH):  # fist freezes the cursor (clutch)
+            raw_gesture = G.classify(lm)
+            gesture, entered = tracker.update(raw_gesture)
+            if gesture == G.POINT:
                 # filtered in UI_W units so the tuning holds at any camera resolution
                 cursor = filt(np.array([nx * (w - 1), ny * (h - 1)]) / s, now) * s
+                if raw_gesture == G.POINT:
+                    # Use the unclamped fingertip so movement at the edge still restarts the hold.
+                    pointing_tip = tip.x * w / s, tip.y * h / s
             else:
                 filt.t = None
         else:
@@ -240,17 +276,14 @@ def main():
 
         uv = warp(cam2map, [cursor])[0] if cam2map is not None else None  # cursor in map pixels
         on_map = uv is not None and pm.inside(uv)
+        progress, pinned = dwell.update(pointing_tip if on_map else None, now)
+        if pinned:
+            pins.append((float(uv[0]), float(uv[1])))
+            toast = (f"GOAL PINNED map px ({uv[0]:.0f}, {uv[1]:.0f})", now, (0, 255, 255))
         if entered:
-            if gesture == G.PINCH:
-                if on_map:
-                    pins.append((float(uv[0]), float(uv[1])))
-                    toast = (f"GOAL PINNED map px ({uv[0]:.0f}, {uv[1]:.0f})", now, (0, 255, 255))
-                else:
-                    toast = ("NO MAP IN VIEW" if uv is None else "OUTSIDE THE MAP",
-                             now, (0, 0, 255))
-            elif gesture == G.PALM:
+            if gesture == G.FOUR_FINGERS:
                 pins.clear()
-                toast = ("STOP - cleared", now, (0, 0, 255))
+                toast = ("GOALS CLEARED", now, (0, 0, 255))
             elif gesture == G.THUMBS_UP:
                 toast = (f"CONFIRMED {len(pins)} goal(s)" if pins else "NO GOAL TO CONFIRM",
                          now, (0, 255, 0))
@@ -272,7 +305,7 @@ def main():
                           (0, 255, 0) if map_seen else (0, 165, 255), px(3, s))
             for xy in warp(map2cam, pins):
                 draw_pin(frame, xy, s)
-        draw_cursor(frame, cursor, color, gesture == G.PINCH, s)
+        draw_cursor(frame, cursor, color, progress, s)
         cv2.putText(frame, f"FPS {fps:.0f}  {'tracking' if tracked else 'no hand'}",
                     (px(20, s), px(40, s)), FONT, 0.9 * s, (255, 255, 255), px(2, s))
         cv2.putText(frame, f"Gesture: {gesture}", (px(20, s), px(80, s)), FONT, 0.9 * s, color,
@@ -292,7 +325,7 @@ def main():
         for xy in warp(pm.from_map, pins):
             draw_pin(proj, xy, k)
         if on_map:
-            draw_cursor(proj, warp(pm.from_map, [uv])[0], color, gesture == G.PINCH, k)
+            draw_cursor(proj, warp(pm.from_map, [uv])[0], color, progress, k)
 
         cv2.imshow("camera", frame)
         cv2.imshow("projection", proj)
@@ -307,9 +340,14 @@ def main():
                 cap.release()
                 cap, cam_index = new, nxt
                 cursor = raw2map = None  # the old camera's pixels mean nothing in the new one
+                filt.t = None
+                tracker = G.GestureTracker()
+                dwell.reset()
                 print("Switched to camera", cam_index)
         if key == ord("m"):
             mirror = not mirror
+            filt.t = None
+            dwell.reset()
         if key == ord("f"):
             fullscreen = not fullscreen
             cv2.setWindowProperty("projection", cv2.WND_PROP_FULLSCREEN,

@@ -1,7 +1,7 @@
 """Rule-based hand gesture classifier on MediaPipe's 21 hand landmarks."""
 import math
 
-POINT, PINCH, FIST, PALM, THUMBS_UP, NONE = "POINT", "PINCH", "FIST", "PALM", "THUMBS_UP", "NONE"
+POINT, FIST, FOUR_FINGERS, THUMBS_UP, NONE = "POINT", "FIST", "FOUR_FINGERS", "THUMBS_UP", "NONE"
 
 
 def _d(a, b):
@@ -10,7 +10,6 @@ def _d(a, b):
 
 def classify(lm):
     """Return one gesture name for a list of 21 normalized landmarks."""
-    pinch_threshold = 0.28
     wrist = lm[0]
     size = _d(wrist, lm[9]) or 1e-6  # wrist -> middle-finger knuckle
 
@@ -19,16 +18,16 @@ def classify(lm):
 
     index, middle, ring, pinky = (extended(8, 6), extended(12, 10),
                                   extended(16, 14), extended(20, 18))
-    thumb = _d(lm[4], lm[17]) > _d(lm[3], lm[17]) * 1.1 and _d(lm[4], lm[5]) > 0.5 * size
-
-    if _d(lm[4], lm[8]) / size < pinch_threshold:
-        return PINCH
-    if index and middle and ring and pinky and thumb:
-        return PALM
+    if index and middle and ring and pinky:
+        thumb_tucked = (_d(lm[4], lm[17]) < 0.95 * _d(lm[3], lm[17])
+                        and _d(lm[4], lm[9]) < 0.85 * size)
+        return FOUR_FINGERS if thumb_tucked else NONE
     if index and not (middle or ring or pinky):
         return POINT
     if not (index or middle or ring or pinky):
-        if thumb and lm[4].y < lm[3].y < lm[5].y and lm[4].y < wrist.y - 0.8 * size:
+        thumb_extended = (_d(lm[4], lm[17]) > 1.1 * _d(lm[3], lm[17])
+                          and _d(lm[4], lm[5]) > 0.5 * size)
+        if thumb_extended and lm[4].y < lm[3].y < lm[5].y and lm[4].y < wrist.y - 0.8 * size:
             return THUMBS_UP
         return FIST
     return NONE
