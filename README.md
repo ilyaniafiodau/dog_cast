@@ -8,18 +8,21 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # once
 .venv/bin/python finger_cursor.py
 ```
 
-Options: `--camera N` choose device · `--list` show working cameras · `--map IMAGE` use a map image.
+By default the app projects `resources/DogCast-map-ArUco.png` with four larger ArUco markers generated around it for camera calibration.
+
+Options: `--camera N` choose device · `--list` show working cameras · `--map IMAGE` choose a different map.
 Keys: `q`/`Esc` quit · `f` fullscreen projection · `m` mirror · `n` next camera.
 The blue box in the camera window is the active area mapped to the full camera view.
-Tune `ACTIVE`, `DWELL_RADIUS` and the One Euro filter params in `finger_cursor.py`.
+Tune `ACTIVE`, `DWELL_START_RADIUS`, `DWELL_END_RADIUS` and the One Euro filter params in `finger_cursor.py`.
 
 ## Gestures
 | Gesture | Action |
 |---|---|
 | Index finger out | Move cursor |
-| Hold your pointing fingertip steady on the map for 5 seconds | Pin one goal. The yellow ring shows progress. Move to another spot or stop pointing to start a new hold. |
-| Fist | Freeze cursor (clutch) |
-| Four fingers extended with the thumb tucked into the palm | Clear all pinned goals |
-| Thumbs up | Confirm the pinned goals |
+| Hold your pointing fingertip steady on the map for 4 seconds | Pin one yellow goal. The yellow ring shows progress as the allowed drift from your starting position grows. Move beyond that tolerance or stop pointing to start a new hold. |
+| Fist | Park the cursor and turn it grey |
+| No recognized gesture | Hide the cursor |
+| Thumbs down (four fingers curled) | Clear all pinned goals |
+| Thumbs up | Confirm all pinned goals and turn them green |
 
 Gesture logic lives in `gestures.py` (rule-based on landmarks, 3-frame debounce).

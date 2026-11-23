@@ -23,10 +23,35 @@ def warp(H, pts):
     return cv2.perspectiveTransform(np.float64(pts).reshape(-1, 1, 2), H).reshape(-1, 2)
 
 
+def _marker_corners(image, marker_ids):
+    corners, ids, _ = DETECTOR.detectMarkers(image)
+    return {} if ids is None else {int(i): c.reshape(4, 2) for i, c in zip(ids.ravel(), corners)
+                                   if int(i) in marker_ids}
+
+
 class ProjectedMap:
-    def __init__(self, map_img):
+    def __init__(self, map_img, *, replace_embedded_markers=False):
         """map_img: the map as a BGR image."""
         self.h, self.w = map_img.shape[:2]
+        embedded = _marker_corners(map_img, range(4))
+        if len(embedded) == 4 and not replace_embedded_markers:
+            self.canvas = map_img.copy()
+            self.marker_pts = embedded
+            # Map coordinates start at the outer edge of the first pixel.
+            self.to_map = np.array([[1, 0, 0.5], [0, 1, 0.5], [0, 0, 1]])
+            self.from_map = np.linalg.inv(self.to_map)
+            return
+
+        if replace_embedded_markers and embedded:
+            map_img = map_img.copy()
+            for corners in embedded.values():
+                pixels = np.rint(corners).astype(np.int32)
+                x, y, width, height = cv2.boundingRect(pixels)
+                margin = round(min(width, height) / 5)  # include DogCast's white marker border
+                left, right = max(0, x - margin), x + width + margin
+                top, bottom = max(0, y - margin), y + height + margin
+                map_img[top:bottom, left:right] = 0
+
         pad = MARKER + 2 * QUIET
         self.canvas = np.zeros((PROJ_H, PROJ_W, 3), np.uint8)
         self.marker_pts = {}  # id -> its 4 corners on the canvas; ids 0..3 = TL, TR, BR, BL
@@ -51,9 +76,7 @@ class ProjectedMap:
 
     def locate(self, frame):
         """Transform camera pixel -> map pixel, or None unless 3+ of the markers are visible."""
-        corners, ids, _ = DETECTOR.detectMarkers(frame)
-        seen = {} if ids is None else {int(i): c.reshape(4, 2) for i, c in zip(ids.ravel(), corners)
-                                       if int(i) in self.marker_pts}
+        seen = _marker_corners(frame, self.marker_pts)
         if len(seen) < 3:
             return None
         # ponytail: plain homography, no lens undistortion; calibrate the camera if pins

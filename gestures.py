@@ -1,7 +1,7 @@
 """Rule-based hand gesture classifier on MediaPipe's 21 hand landmarks."""
 import math
 
-POINT, FIST, FOUR_FINGERS, THUMBS_UP, NONE = "POINT", "FIST", "FOUR_FINGERS", "THUMBS_UP", "NONE"
+POINT, FIST, THUMBS_UP, THUMBS_DOWN, NONE = "POINT", "FIST", "THUMBS_UP", "THUMBS_DOWN", "NONE"
 
 
 def _d(a, b):
@@ -18,17 +18,18 @@ def classify(lm):
 
     index, middle, ring, pinky = (extended(8, 6), extended(12, 10),
                                   extended(16, 14), extended(20, 18))
-    if index and middle and ring and pinky:
-        thumb_tucked = (_d(lm[4], lm[17]) < 0.95 * _d(lm[3], lm[17])
-                        and _d(lm[4], lm[9]) < 0.85 * size)
-        return FOUR_FINGERS if thumb_tucked else NONE
     if index and not (middle or ring or pinky):
         return POINT
     if not (index or middle or ring or pinky):
-        thumb_extended = (_d(lm[4], lm[17]) > 1.1 * _d(lm[3], lm[17])
-                          and _d(lm[4], lm[5]) > 0.5 * size)
-        if thumb_extended and lm[4].y < lm[3].y < lm[5].y and lm[4].y < wrist.y - 0.8 * size:
-            return THUMBS_UP
+        tip, joint, index_knuckle = lm[4], lm[3], lm[5]
+        thumb_extended = (_d(tip, lm[17]) > 1.1 * _d(joint, lm[17])
+                          and _d(tip, index_knuckle) > 0.5 * size)
+        if thumb_extended:
+            if tip.y < joint.y < index_knuckle.y and tip.y < wrist.y - 0.8 * size:
+                return THUMBS_UP
+            if (tip.y - joint.y > abs(tip.x - joint.x)
+                    and tip.y > index_knuckle.y and tip.y > wrist.y + 0.8 * size):
+                return THUMBS_DOWN
         return FIST
     return NONE
 
