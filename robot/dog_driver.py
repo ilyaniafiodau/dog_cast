@@ -2,7 +2,7 @@
 
 Real robot: Yahboom DOGZILLALib 2.0.7 over the STM32 serial port (stop the Yahboom boot app
 first; only one process may own /dev/ttyAMA0). Facts from its source
-(vendor/yahboom/DOGZILLALib/src/DOGZILLALib/DOGZILLALib.py):
+(DOGZILLALib.py in Yahboom's package, not included in this repository):
 - forward(step) is clamped to 0..20 (VX_LIMIT is 25, but move_x clamps at 20).
 - turn(step) is clamped to +-70, and any non-zero |step| below 30 is raised to 30,
   so a turn slower than 30 does not exist. Positive = left (right-hand rule about z up).

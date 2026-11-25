@@ -2,7 +2,7 @@
 
 Every transport offers send_goals(goals), clear() and poll_status(); pick one with make_sink:
   "print"           print only (default)
-  "udp://HOST:PORT" JSON datagrams to dogcast-robot/simple_goto.py
+  "udp://HOST:PORT" JSON datagrams to robot/simple_goto.py
   "ros2"            geometry_msgs/PoseStamped on /goal_pose (Stage D, needs rclpy)
 
 UDP protocol (one JSON object per datagram, version 1):

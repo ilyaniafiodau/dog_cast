@@ -1,6 +1,6 @@
 """Stage B goal executor without SLAM: turn to face each goal (IMU), then walk for a time.
 
-Listens for goal_link JSON datagrams (dogcast-interface/goal_link.py), keeps a dead-reckoned
+Listens for goal_link JSON datagrams (goal_link.py in the repository root), keeps a dead-reckoned
 pose in the map frame from a known start pose, and answers with status messages.
 Expect drift after a few metres; this exists to prove finger -> robot end to end.
 

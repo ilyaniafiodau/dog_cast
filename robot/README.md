@@ -1,12 +1,12 @@
-# dogcast-robot
+# robot
 
 Robot-side code for DogCast. Stage B: `simple_goto.py` executes goals from the finger interface without SLAM.
 
 ## Pipeline
-`dogcast-interface/finger_cursor.py --map-yaml MAP.yaml --send udp://PI_IP:5005` → JSON goals in metres (map frame) → `simple_goto.py` on the Pi. For each goal, the robot turns until the IMU yaw faces it, then walks for `distance / walk_speed`. It sends `accepted / moving / arrived / aborted` back to the interface. The protocol is documented in `dogcast-interface/goal_link.py`.
+`finger_cursor.py --map-yaml MAP.yaml --send udp://PI_IP:5005` → JSON goals in metres (map frame) → `simple_goto.py` on the Pi. For each goal, the robot turns until the IMU yaw faces it, then walks for `distance / walk_speed`. It sends `accepted / moving / arrived / aborted` back to the interface. The protocol is documented in `goal_link.py` (repository root).
 
 ## On the Pi: step by step
-This summarises Yahboom's manual (`vendor/yahboom/manual_pdf/`: sections 01/2 safety, 05/1 SSH, 05/9 boot app, 05/10–11 network) together with what their code actually does. The default login, VNC and hotspot passwords are in manual 01/2 and are not repeated here.
+This summarises Yahboom's manual (not included in this repository; sections 01/2 safety, 05/1 SSH, 05/9 boot app, 05/10–11 network) together with what their code actually does. The default login, VNC and hotspot passwords are in manual 01/2 and are not repeated here.
 
 1. **Charge first.**
    - Plugging in the charger cuts power to the Pi, so save your work before charging.
@@ -15,9 +15,9 @@ This summarises Yahboom's manual (`vendor/yahboom/manual_pdf/`: sections 01/2 sa
 2. **Join the same network.**
    - The factory image starts as a Wi-Fi hotspot, `DOGZILLA_WIFI`. Either connect the laptop to it, or switch the Pi to the lab router with `sudo nmcli --ask dev wifi connect <ssid>` (manual 05/11). On a router, the robot and laptop must be on the same LAN.
    - The OLED shows the Pi's IP address on its last line (`IPA`).
-3. **Copy the code** from the laptop:
+3. **Copy the code** from the laptop (run in the repository root):
    ```bash
-   rsync -av --exclude __pycache__ dogcast-robot/ <user>@PI_IP:~/dogcast-robot/
+   rsync -av --exclude __pycache__ robot/ <user>@PI_IP:~/dogcast-robot/
    ssh <user>@PI_IP
    ```
 4. **Free the serial port `/dev/ttyAMA0`.** On the stock image, up to four programs may hold it:
@@ -55,7 +55,7 @@ This summarises Yahboom's manual (`vendor/yahboom/manual_pdf/`: sections 01/2 sa
 ## Without the robot
 ```bash
 python3 simple_goto.py --dry-run                   # simulated IMU, prints the motor commands
-python3 ../dogcast-interface/finger_cursor.py --map-yaml ../dogcast-interface/resources/test_map.yaml \
+python3 ../finger_cursor.py --map-yaml ../resources/test_map.yaml \
         --send udp://127.0.0.1:5005
 ```
 
@@ -66,7 +66,7 @@ python3 ../dogcast-interface/finger_cursor.py --map-yaml ../dogcast-interface/re
 - For first runs, use a low `walk_step`, or lift the robot so its legs are off the ground.
 
 ## DOGZILLALib facts (from its 2.0.7 source; the Pi has a newer version, so re-check there)
-- `forward(step)` is clamped to 0..20. HANDOFF previously said 25, which is the protocol limit, not what the library accepts.
+- `forward(step)` is clamped to 0..20. The protocol limit is 25, but the library does not accept that much.
 - `turn` is clamped to ±70. Any non-zero speed below 30 becomes 30, so the slowest turn is 30. Positive is left.
 - `read_yaw()` returns 0 on a failed read. Because of that, `dog_driver.Dog.yaw_deg()` does its own read and returns `None` on failure.
 - Every read waits 50 ms for the STM32's answer.
