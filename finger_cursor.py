@@ -3,7 +3,8 @@
 The "projection" window (the map between four markers) goes on the projector. Hold your
 index fingertip steady over a map location for four seconds to pin a goal in map pixels.
 
-Usage: finger_cursor.py [--camera N] [--list] [--map IMAGE]
+Usage: finger_cursor.py [--camera N] [--list] [--map IMAGE] [--map-yaml YAML]
+                        [--send print|udp://HOST:PORT|ros2]
 Keys: q/ESC quit, f fullscreen projection, m mirror, n next camera.
 Gestures: point=move, fist=freeze cursor, thumbs-down=clear, thumbs-up=confirm.
 """
@@ -21,6 +22,8 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
 import gestures as G
+from goal_link import make_sink
+from map_meta import load_map_yaml, map_to_bgr
 from projected_map import ProjectedMap, warp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -181,26 +184,43 @@ def draw_cursor(img, xy, color, progress, k):
         cv2.ellipse(img, p, (radius, radius), -90, 0, 360 * progress, YELLOW, px(4, k))
 
 
-def load_map(path):
-    """Read the map image to project."""
-    img = cv2.imread(path)
+def load_map(path, meta=None):
+    """Read the map image to project; a grey map_server image is recoloured for projection."""
+    img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
     if img is None:
         raise SystemExit(f"Cannot read map image: {path}")
-    return img
+    if img.ndim == 2:
+        return map_to_bgr(img, meta)
+    return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR) if img.shape[2] == 4 else img
+
+
+def fmt_m(xy):
+    return f"({xy[0]:.2f} m, {xy[1]:.2f} m)"
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
     ap.add_argument("--list", action="store_true", help="list working cameras and exit")
-    ap.add_argument("--map", default=DEFAULT_MAP,
-                    help="map image to project (default: DogCast-map-ArUco.png)")
+    ap.add_argument("--map", help="map image to project (default: the image named in "
+                    "--map-yaml, else DogCast-map-ArUco.png)")
+    ap.add_argument("--map-yaml", help="map_server yaml (e.g. mymap.yaml): goals in metres")
+    ap.add_argument("--send", default="print",
+                    help="where confirmed goals go: print | udp://HOST:PORT | ros2")
     args = ap.parse_args()
     if args.list:
         print("Working cameras:", list_cameras() or "none")
         return
-    is_dogcast_map = os.path.realpath(args.map) == os.path.realpath(DEFAULT_MAP)
-    pm = ProjectedMap(load_map(args.map), replace_embedded_markers=is_dogcast_map)
+    meta = load_map_yaml(args.map_yaml) if args.map_yaml else None
+    map_path = args.map or (meta.image_path if meta else DEFAULT_MAP)
+    is_dogcast_map = os.path.realpath(map_path) == os.path.realpath(DEFAULT_MAP)
+    pm = ProjectedMap(load_map(map_path, meta), replace_embedded_markers=is_dogcast_map)
+    if meta and (pm.w, pm.h) != (meta.width, meta.height):
+        raise SystemExit(f"{map_path} is {pm.w}x{pm.h} px but {args.map_yaml} describes "
+                         f"{meta.width}x{meta.height} px")
+    sink = make_sink(args.send)
+    if meta is None and args.send != "print":
+        print("warning: no --map-yaml, so goals have no metres and will not be sent")
     if not os.path.exists(MODEL):
         raise SystemExit(f"Missing model file: {MODEL}")
     options = vision.HandLandmarkerOptions(
@@ -288,18 +308,27 @@ def main():
         progress, pinned = dwell.update(pointing_tip if on_map else None, now)
         if pinned:
             pins.append((float(uv[0]), float(uv[1])))
-            toast = (f"GOAL PINNED map px ({uv[0]:.0f}, {uv[1]:.0f})", now, YELLOW)
+            where = fmt_m(meta.px_to_world(*uv)) if meta else f"map px ({uv[0]:.0f}, {uv[1]:.0f})"
+            toast = (f"GOAL PINNED {where}", now, YELLOW)
         if entered:
             if gesture == G.THUMBS_DOWN:
                 pins.clear()
                 confirmed_pin_count = 0
                 toast = ("GOALS CLEARED", now, (0, 0, 255))
+                sink.clear()
             elif gesture == G.THUMBS_UP:
                 confirmed_pin_count = len(pins)
                 toast = (f"CONFIRMED {confirmed_pin_count} goal(s)" if pins else "NO GOAL TO CONFIRM",
                          now, GREEN)
                 print("goals (map px):", [(round(u, 1), round(v, 1)) for u, v in pins])
+                if meta and pins:
+                    goals_m = [meta.px_to_world(u, v) for u, v in pins]
+                    print("goals (map m):", [(round(x, 2), round(y, 2)) for x, y in goals_m])
+                    sink.send_goals(goals_m)
             print("gesture:", gesture)
+        for st in sink.poll_status():
+            print("robot:", st)
+            toast = (f"ROBOT: {st.get('state')}", now, (255, 255, 255))
 
         cv2.rectangle(frame, (int(x0 * w), int(y0 * h)), (int(x1 * w), int(y1 * h)),
                       (255, 200, 0), 2)
