@@ -3,8 +3,11 @@
 The projector shows ProjectedMap.canvas. A camera that sees the projection finds the ArUco
 markers, which gives the transform from camera pixels to map pixels. Map pixels are
 continuous: (0, 0) is the top-left corner of the map image and (w, h) its bottom-right.
+Project an image: python projected_map.py IMAGE
 Self-check: python projected_map.py
 """
+import argparse
+
 import cv2
 import numpy as np
 
@@ -110,5 +113,35 @@ def _selfcheck():
     print("projected_map self-check ok")
 
 
+def main():
+    parser = argparse.ArgumentParser(description="Project an image with ArUco corner markers.")
+    parser.add_argument("image", nargs="?", help="image to display (omit to run the self-check)")
+    args = parser.parse_args()
+    if args.image is None:
+        _selfcheck()
+        return
+
+    image = cv2.imread(args.image)
+    if image is None:
+        parser.error(f"Cannot read image: {args.image}")
+
+    canvas = ProjectedMap(image).canvas
+    window = "projection"
+    cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+    try:
+        cv2.imshow(window, canvas)
+        cv2.resizeWindow(window, canvas.shape[1] // 2, canvas.shape[0] // 2)
+        while True:
+            key = cv2.waitKey(25) & 0xFF
+            if key in (ord("q"), 27) or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) == 0:
+                break
+            if key == ord("f"):
+                fullscreen = cv2.getWindowProperty(window, cv2.WND_PROP_FULLSCREEN)
+                mode = cv2.WINDOW_NORMAL if fullscreen == cv2.WINDOW_FULLSCREEN else cv2.WINDOW_FULLSCREEN
+                cv2.setWindowProperty(window, cv2.WND_PROP_FULLSCREEN, mode)
+    finally:
+        cv2.destroyAllWindows()
+
+
 if __name__ == "__main__":
-    _selfcheck()
+    main()

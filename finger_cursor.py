@@ -3,7 +3,7 @@
 The "projection" window (the map between four markers) goes on the projector. Hold your
 index fingertip steady over a map location for four seconds to pin a goal in map pixels.
 
-Usage: finger_cursor.py [--camera N] [--list] [--map IMAGE]
+Usage: finger_cursor.py [--camera N | --camera-url URL] [--list] [--map IMAGE]
 Keys: q/ESC quit, f fullscreen projection, m mirror, n next camera.
 Gestures: point=move, fist=freeze cursor, thumbs-down=clear, thumbs-up=confirm.
 """
@@ -124,20 +124,39 @@ def open_camera(index):
     return LatestFrame(cap)
 
 
-class LatestFrame:
-    """Reads the camera in a thread so read() always returns the newest frame."""
+def open_camera_stream(url):
+    cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG, [
+        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+        cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2000,
+    ])
+    if not cap.isOpened():
+        cap.release()
+        return None
+    return LatestFrame(cap, stop_on_failure=True)
 
-    def __init__(self, cap):
+
+class LatestFrame:
+    """Read the camera in a thread and deliver the newest frame to the app."""
+
+    def __init__(self, cap, *, stop_on_failure=False):
         self.cap, self.frame, self.stamp, self.seen = cap, None, 0, 0
         self.lock, self.running = threading.Lock(), True
-        threading.Thread(target=self._loop, daemon=True).start()
+        self.stop_on_failure = stop_on_failure
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
 
     def _loop(self):
-        while self.running:
-            ok, f = self.cap.read()
-            if ok:
+        try:
+            while self.running:
+                ok, frame = self.cap.read()
+                if not ok:
+                    if self.stop_on_failure:
+                        return
+                    continue
                 with self.lock:
-                    self.frame, self.stamp = f, self.stamp + 1
+                    self.frame, self.stamp = frame, self.stamp + 1
+        finally:
+            self.running = False
 
     def read(self):
         while self.running:
@@ -150,7 +169,8 @@ class LatestFrame:
 
     def release(self):
         self.running = False
-        time.sleep(0.05)
+        # The stream read has a timeout, so join before releasing its FFmpeg capture.
+        self.thread.join(timeout=None if self.stop_on_failure else 0.05)
         self.cap.release()
 
 
@@ -191,7 +211,9 @@ def load_map(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+    camera_source = ap.add_mutually_exclusive_group()
+    camera_source.add_argument("--camera", type=int, default=0, help="local camera index (default 0)")
+    camera_source.add_argument("--camera-url", metavar="URL", help="network video stream URL")
     ap.add_argument("--list", action="store_true", help="list working cameras and exit")
     ap.add_argument("--map", default=DEFAULT_MAP,
                     help="map image to project (default: DogCast-map-ArUco.png)")
@@ -211,11 +233,18 @@ def main():
     landmarker = vision.HandLandmarker.create_from_options(options)
 
     cam_index = args.camera
-    cap = open_camera(cam_index)
-    if cap is None:
-        raise SystemExit(f"Cannot open camera {cam_index}. Try --list.")
-    cameras = list_cameras()
-    print("Working cameras:", cameras, "| using", cam_index)
+    if args.camera_url:
+        cap = open_camera_stream(args.camera_url)
+        if cap is None:
+            raise SystemExit("Cannot open camera stream. Check the URL and stream server.")
+        cameras = []
+        print("Using network camera stream")
+    else:
+        cap = open_camera(cam_index)
+        if cap is None:
+            raise SystemExit(f"Cannot open camera {cam_index}. Try --list.")
+        cameras = list_cameras()
+        print("Working cameras:", cameras, "| using", cam_index)
 
     cv2.namedWindow("camera", cv2.WINDOW_NORMAL)
     cv2.namedWindow("projection", cv2.WINDOW_NORMAL)  # drag onto the projector, then press f
@@ -236,6 +265,8 @@ def main():
     while True:
         ok, frame = cap.read()
         if not ok:
+            if args.camera_url:
+                print("Camera stream ended. Check the connection and restart DogCast.")
             break
         h, w = frame.shape[:2]
         s = w / UI_W  # overlay scale
