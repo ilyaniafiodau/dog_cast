@@ -31,7 +31,7 @@ FONT = cv2.FONT_HERSHEY_SIMPLEX
 # Central region of the camera image that maps to the whole camera image.
 ACTIVE = (0.2, 0.15, 0.8, 0.75)  # x0, y0, x1, y1 (normalized)
 INDEX_TIP = 8
-DWELL_SECONDS = 4.0
+DWELL_SECONDS = 3.0
 # Fingertip movement tolerance grows between these radii in camera pixels at UI_W width.
 DWELL_START_RADIUS = 16
 DWELL_END_RADIUS = 24
