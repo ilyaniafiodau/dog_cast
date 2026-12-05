@@ -12,8 +12,8 @@ By default the app projects `resources/DogCast-map-ArUco.png` with four larger A
 
 Options: `--camera N` choose a local device · `--camera-url URL` use a network stream · `--list` show working local cameras · `--map IMAGE` choose a different map.
 Keys: `q`/`Esc` quit · `f` fullscreen projection · `m` mirror · `n` next camera.
-The blue box in the camera window is the active area mapped to the full camera view.
-Tune `ACTIVE`, `DWELL_START_RADIUS`, `DWELL_END_RADIUS` and the One Euro filter params in `finger_cursor.py`.
+The projected cursor follows the index fingertip in camera coordinates. Point close to the projection surface for accurate placement.
+Tune `DWELL_START_RADIUS`, `DWELL_END_RADIUS` and the One Euro filter params in `finger_cursor.py`.
 
 ## Project an image without the webcam
 
@@ -36,23 +36,54 @@ ros2 run web_video_server web_video_server --ros-args -p address:=127.0.0.1
 On the Mac, keep an SSH tunnel to that host open. Replace `USER@ROS_HOST` with its SSH login.
 
 ```bash
-ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 USER@ROS_HOST
+ssh -N -L 127.0.0.1:18080:127.0.0.1:8080 USER@ROS_HOST
 ```
 
 In a second Mac terminal, run DogCast with the stream URL. Replace `/usb_cam/image_raw` with the topic found above.
 
 ```bash
-camera_url='http://127.0.0.1:8080/stream?topic=/usb_cam/image_raw&type=mjpeg&qos_profile=sensor_data'
+camera_url='http://127.0.0.1:18080/stream?topic=/usb_cam/image_raw&type=mjpeg&qos_profile=sensor_data'
 .venv/bin/python finger_cursor.py --camera-url "$camera_url"
 ```
 
 Use the **camera** window to frame the projection with all four markers visible from Dogzilla. Keep Dogzilla stationary while pointing.
 
+## Project the live LiDAR map and hand gestures
+
+Start Cartographer and its occupancy grid publisher on the dog. In the same ROS 2 environment,
+run the included publisher from a directory containing the script (it uses Python OpenCV and NumPy):
+
+```bash
+python3 lidar_map_publisher.py
+```
+
+It renders `/map` onto a fixed 20 × 15 m view centered at the map origin and publishes
+`/dogcast/map_image_fixed`. As the grid grows or its origin shifts, a doorway stays at
+the same image pixel. To cover another area, set `--bounds XMIN YMIN XMAX YMAX` in meters
+before starting the session. Areas outside those bounds are cropped.
+
+With the camera stream, web video server, and SSH tunnel above running, launch on the laptop:
+
+```bash
+.venv/bin/python finger_cursor.py \
+  --camera-url 'http://127.0.0.1:18080/stream?topic=/usb_cam/image_raw&type=mjpeg&qos_profile=sensor_data' \
+  --map-url 'http://127.0.0.1:18080/snapshot?topic=/dogcast/map_image_fixed'
+```
+
+Move **projection** to the projector and press **f**. Wait for **Map: tracking** on the
+laptop, then point. The cursor, hold ring, and pins update on each processed camera frame.
+The map refreshes in the background every five seconds. Set `--map-interval 2` for a
+two-second interval. A failed refresh leaves the last map and all pins visible.
+
+You can also pass the existing `/dogcast/map_image` snapshot URL for a map with fixed
+origin, orientation, resolution, and dimensions. Use the included publisher for a growing
+SLAM map. An image alone carries no world coordinates.
+
 ## Gestures
 | Gesture | Action |
 |---|---|
-| Index finger out | Move cursor |
-| Hold your pointing fingertip steady on the map for 4 seconds | Pin one yellow goal. The yellow ring shows progress as the allowed drift from your starting position grows. Move beyond that tolerance or stop pointing to start a new hold. |
+| Index finger out | Move the red cursor |
+| Hold your pointing fingertip steady on the map for 2 seconds | Pin one blue goal. The blue ring shows progress as the allowed drift from your starting position grows. If you move away or stop pointing, return within the saved tolerance in 1 second to resume. The interruption adds no progress. You can also start a fresh hold at another spot. |
 | Fist | Park the cursor and turn it grey |
 | No recognized gesture | Hide the cursor |
 | Thumbs down (four fingers curled) | Clear all pinned goals |
