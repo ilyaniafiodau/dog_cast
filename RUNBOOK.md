@@ -99,13 +99,13 @@ docker exec -it vigilant_mclean bash
 | # | Where | Command |
 |---|---|---|
 | P1 | Pi | `ros2 launch bringup Navigation_bringup.launch.py` |
-| P2 | Pi | Cartographer and its occupancy grid node: see phase 4 |
+| P2 | Pi | `bash /root/dogcast/slam/run_cartographer.sh [MAP_NAME]` (phase 4) |
 | P3 | Pi | `bash /root/dogcast/robot/dogcast_pi_extras.sh` |
 | L1 | laptop | `ssh -N -L 127.0.0.1:18080:127.0.0.1:8080 dogzilla` |
 | L2 | laptop | `ros2 launch nav2/dogzilla_nav2.launch.py` |
 | L3 | laptop | `python3 goal_bridge.py` |
 | L4 | laptop | `.venv/bin/python finger_screen.py --camera 0 --map-url 'http://127.0.0.1:18080/snapshot?topic=/dogcast/map_image_fixed' --send udp://127.0.0.1:5005` |
-| L5 | laptop | `rviz2` (Fixed Frame `map`; add Map `/map`, LaserScan `/scan`, TF, Path `/plan`), plus checks |
+| L5 | laptop | `rviz2 -d nav2/dogcast.rviz`, plus checks |
 
 Start them in this order: P1, P2, P3, then L1 to L5. Stop them in the reverse order.
 
@@ -139,7 +139,7 @@ fixed robot pose.
 2. `ros2 launch nav2/dogzilla_nav2.launch.py`. Wait for `Managed nodes are active`.
 3. `python3 goal_bridge.py`
 4. `.venv/bin/python finger_screen.py --map-yaml resources/test_map.yaml --send udp://127.0.0.1:5005`
-5. `ros2 topic echo /dogcast/cmd_vel_nav` and `rviz2`
+5. `ros2 topic echo /dogcast/cmd_vel_nav` and `rviz2 -d nav2/dogcast.rviz`
 
 Pin a goal in free space, then give a thumbs-up. **Pass when:**
 - the toasts show `accepted` and then `moving`;
@@ -161,27 +161,32 @@ If nothing shows up:
 - try the laptop on the dog's own hotspot.
 
 ### Phase 4: SLAM (P1, P2, L5)
-1. **Find how Ilya runs Cartographer.** His config `dogzilla.lua` was read from a temporary
-   folder `/tmp/dogcast-slam-*`, which no longer exists. Ask Ilya for his command. In the
-   container, also check:
+Ilya's Cartographer config is `/tmp/dogcast-slam-*/dogzilla.lua` in the container (a copy is
+in `vendor/pi_snapshot_2026-12-06/cartographer/`). It sets `publish_to_tf = false`, because
+Cartographer attached to `base_link` would clash with Yahboom's `base_footprint → base_link`.
+Without that TF, Nav2 cannot locate the robot. `slam/dogzilla_nav2.lua` is the same config
+with `published_frame = "base_footprint"` and TF on.
+
+1. **Stop any other Cartographer** (for example one Ilya started). The script refuses to start
+   while another one runs.
+2. **Start it in P2.** Pass a name to save the map when you press Ctrl+C:
    ```bash
-   find / -name "*.lua" -not -path "/opt/ros/*" -not -path "/proc/*" 2>/dev/null
+   bash /root/dogcast/slam/run_cartographer.sh lab1   # saves /root/dogcast/maps/lab1.{pbstream,pgm,yaml}
    ```
-   If neither turns anything up, write a config from Yahboom's `dog_2d.lua` with these
-   settings:
-   - `provide_odom_frame = true`, `published_frame = "base_footprint"`
-   - `use_odometry = false`, `use_imu_data = false`
-   - occupancy grid resolution 0.05
-2. **Start it in P2.** On the laptop, run:
+3. **On the laptop, check the result:**
    ```bash
    ros2 run tf2_tools view_frames   # writes frames_*.pdf
    ros2 topic info -v /map           # QoS of /map
    ```
    **Pass when:**
-   - the PDF shows `map → odom → base_footprint → base_link`;
+   - the PDF shows `map → odom → base_footprint → base_link`, and `base_link` has one parent;
+   - `/map` is RELIABLE and VOLATILE (what `nav2/dogzilla_nav2.yaml` expects);
    - `/map` grows in rviz while you drive slowly with teleop (press `k` to stop).
-3. **If there is no `odom` frame,** set `local_costmap.global_frame` and
-   `behavior_server.global_frame` to `map` in `nav2/dogzilla_nav2.yaml`.
+4. **If the TF tree is different:**
+   - If there is no `odom` frame, set `local_costmap.global_frame` and
+     `behavior_server.global_frame` to `map` in `nav2/dogzilla_nav2.yaml`.
+   - If rviz shows TF warnings about `base_link`, something else also publishes its parent.
+     Check `ros2 run tf2_ros tf2_monitor`.
 
 ### Phase 5: watchdog (lift the dog so its legs are off the ground; P1 + P3)
 1. On the laptop:
@@ -234,5 +239,10 @@ Then try two pins, and a thumbs-down mid-way.
 - `goal_bridge.py`: UDP goals → Nav2 `navigate_to_pose`, with status back. Runs on the laptop.
 - `nav2/dogzilla_nav2.launch.py`, `nav2/dogzilla_nav2.yaml`: Nav2 without map_server.
 - `nav2/fake_slam.py`: a stand-in for Cartographer in phase 2.
+- `nav2/dogcast.rviz`: rviz view from above on `map`: SLAM map, both costmaps, `/plan` (green),
+  the path the controller follows (blue), footprint, `/scan` (red), TF, and the Nav2 panel. The
+  **Nav2 Goal** tool sends a goal straight to Nav2 (phase 6). The RobotModel display is off; turn it
+  on if the Pi publishes `/robot_description`.
 - `robot/cmd_vel_watchdog.py`, `robot/dogcast_pi_extras.sh`: Pi side, in the container.
+- `slam/dogzilla_nav2.lua`, `slam/run_cartographer.sh`: Cartographer with the TF Nav2 needs (P2).
 - `lidar_map_publisher.py`: `/map` → a fixed-viewport image for the interfaces (Ilya).

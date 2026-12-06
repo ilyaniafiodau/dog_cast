@@ -13,6 +13,7 @@ Usage: python3 cmd_vel_watchdog.py [--timeout 0.5] [--max-linear 0.3] [--max-ang
 """
 import argparse
 import math
+import signal
 
 import rclpy
 from geometry_msgs.msg import Twist
@@ -74,7 +75,11 @@ def main():
         value = getattr(args, name)
         if not (math.isfinite(value) and value > 0):
             ap.error(f"--{name.replace('_', '-')} must be positive")
-    # Handle Ctrl+C here, so the context is still up to send the final stop.
+    # Handle Ctrl+C here, so the context is still up to send the final stop. Install the
+    # handlers explicitly: a script that starts us in the background leaves SIGINT ignored,
+    # and docker stop or kill sends SIGTERM.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = Watchdog(args)
     try:
