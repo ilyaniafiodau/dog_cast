@@ -33,12 +33,13 @@ def _marker_corners(image, marker_ids):
 
 
 class ProjectedMap:
-    def __init__(self, map_img, *, replace_embedded_markers=False):
+    def __init__(self, map_img, *, replace_embedded_markers=False, live=False):
         """map_img: the map as a BGR image."""
         self.h, self.w = map_img.shape[:2]
-        embedded = _marker_corners(map_img, range(4))
+        embedded = {} if live else _marker_corners(map_img, range(4))
         if len(embedded) == 4 and not replace_embedded_markers:
             self.canvas = map_img.copy()
+            self.map_rect = (0, 0, self.w, self.h)
             self.marker_pts = embedded
             # Map coordinates start at the outer edge of the first pixel.
             self.to_map = np.array([[1, 0, 0.5], [0, 1, 0.5], [0, 0, 1]])
@@ -70,12 +71,19 @@ class ProjectedMap:
         k = min((PROJ_W - 2 * pad) / self.w, PROJ_H / self.h)
         sw, sh = round(self.w * k), round(self.h * k)
         ox, oy = (PROJ_W - sw) // 2, (PROJ_H - sh) // 2
-        self.canvas[oy:oy + sh, ox:ox + sw] = cv2.resize(
-            map_img, (sw, sh), interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_NEAREST)
+        self.map_rect = (ox, oy, sw, sh)
+        self.update_image(map_img)
         self.to_map = np.array([[self.w / sw, 0, (0.5 - ox) * self.w / sw],
                                 [0, self.h / sh, (0.5 - oy) * self.h / sh],
                                 [0, 0, 1]])  # canvas pixel -> map pixel
         self.from_map = np.linalg.inv(self.to_map)
+
+    def update_image(self, image):
+        """Refresh the map inside the generated border, preserving calibration."""
+        x, y, w, h = self.map_rect
+        area = self.canvas[y:y + h, x:x + w]
+        method = cv2.INTER_AREA if w < self.w else cv2.INTER_NEAREST
+        cv2.resize(image, (w, h), dst=area, interpolation=method)
 
     def locate(self, frame):
         """Transform camera pixel -> map pixel, or None unless 3+ of the markers are visible."""
