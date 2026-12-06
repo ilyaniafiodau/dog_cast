@@ -71,8 +71,9 @@ run `ssh-copy-id dogzilla` once.
 ```bash
 # laptop, in dogcast-interface/
 rsync -av --exclude .venv --exclude __pycache__ ./ dogzilla:~/dogcast/
-# Pi (the container must be running: see "Every session" step 1)
-ssh dogzilla 'docker cp ~/dogcast vigilant_mclean:/root/'
+# Pi (the container must be running: see "Every session" step 1). docker cp fails on this
+# container (its /dev/myspeech mount), so stream a tar through docker exec instead:
+ssh dogzilla 'docker exec vigilant_mclean mkdir -p /root/dogcast && tar -C ~/dogcast --exclude=.git --exclude=__pycache__ -cf - . | docker exec -i vigilant_mclean tar -C /root/dogcast -xf -'
 ```
 
 ## Every session
@@ -173,6 +174,16 @@ with `published_frame = "base_footprint"` and TF on.
    ```bash
    bash /root/dogcast/slam/run_cartographer.sh lab1   # saves /root/dogcast/maps/lab1.{pbstream,pgm,yaml}
    ```
+   To save a snapshot **without stopping SLAM** (needed for phases 5 to 8), from the laptop:
+   ```bash
+   ssh dogzilla 'docker exec vigilant_mclean bash /root/dogcast/slam/save_map.sh phase4'
+   ```
+   Copy it to the laptop (`maps/` is git-ignored) for `finger_screen.py --map-yaml maps/phase4.yaml`:
+   ```bash
+   mkdir -p maps; for f in phase4.pgm phase4.yaml phase4.pbstream; do
+     ssh dogzilla "docker exec vigilant_mclean cat /root/dogcast/maps/$f" > maps/$f; done
+   sed -i 's#^image: .*#image: phase4.pgm#' maps/phase4.yaml
+   ```
 3. **On the laptop, check the result:**
    ```bash
    ros2 run tf2_tools view_frames   # writes frames_*.pdf
@@ -180,7 +191,7 @@ with `published_frame = "base_footprint"` and TF on.
    ```
    **Pass when:**
    - the PDF shows `map → odom → base_footprint → base_link`, and `base_link` has one parent;
-   - `/map` is RELIABLE and VOLATILE (what `nav2/dogzilla_nav2.yaml` expects);
+   - `/map` is RELIABLE and TRANSIENT_LOCAL (what `nav2/dogzilla_nav2.yaml` expects);
    - `/map` grows in rviz while you drive slowly with teleop (press `k` to stop).
 4. **If the TF tree is different:**
    - If there is no `odom` frame, set `local_costmap.global_frame` and
@@ -245,4 +256,5 @@ Then try two pins, and a thumbs-down mid-way.
   on if the Pi publishes `/robot_description`.
 - `robot/cmd_vel_watchdog.py`, `robot/dogcast_pi_extras.sh`: Pi side, in the container.
 - `slam/dogzilla_nav2.lua`, `slam/run_cartographer.sh`: Cartographer with the TF Nav2 needs (P2).
+- `slam/save_map.sh`: saves the map while SLAM keeps running.
 - `lidar_map_publisher.py`: `/map` → a fixed-viewport image for the interfaces (Ilya).

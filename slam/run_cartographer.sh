@@ -26,6 +26,8 @@ CONFIG_DIR="$DOGCAST_DIR/slam"
 CONFIG=dogzilla_nav2.lua
 SAVE_NAME="${1:-}"
 
+# docker exec does not read .bashrc, which is where the container sets the domain.
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-12}"
 set +u; source /opt/ros/humble/setup.bash; set -u
 echo "[info] ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-unset}  config: $CONFIG_DIR/$CONFIG"
 

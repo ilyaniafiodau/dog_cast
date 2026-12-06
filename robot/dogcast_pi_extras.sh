@@ -17,6 +17,8 @@ DOGCAST_DIR="${DOGCAST_DIR:-/root/dogcast}"
 LOG_DIR="${LOG_DIR:-/tmp/dogcast_logs}"
 MAP_ARGS="${MAP_ARGS:-}"
 mkdir -p "$LOG_DIR"
+# docker exec does not read .bashrc, which is where the container sets the domain.
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-12}"
 set +u; source /opt/ros/humble/setup.bash; set -u
 echo "[info] ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-unset}  logs: $LOG_DIR"
 

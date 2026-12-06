@@ -1,6 +1,6 @@
 """Stand in for Cartographer when testing Nav2 without the robot (RUNBOOK.md, phase 2).
 
-Publishes a map_server map (yaml + pgm) on /map once a second as volatile, like
+Publishes a map_server map (yaml + pgm) on /map once a second as transient local, like
 Cartographer's occupancy grid node, and the TF chain the robot would have:
 map -> odom (identity), odom -> base_footprint (--pose), and base_footprint -> base_link
 (the offset of Yahboom's tf_publisher). The robot never moves, so Nav2 plans a path and
@@ -17,6 +17,7 @@ import numpy as np
 import rclpy
 from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import OccupancyGrid
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from tf2_ros import StaticTransformBroadcaster
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,7 +59,7 @@ def main():
 
     rclpy.init()
     node = rclpy.create_node("dogcast_fake_slam")
-    pub = node.create_publisher(OccupancyGrid, "/map", 10)
+    pub = node.create_publisher(OccupancyGrid, "/map", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
     grid = OccupancyGrid()
     grid.header.frame_id = "map"
     grid.info.resolution = meta.resolution
