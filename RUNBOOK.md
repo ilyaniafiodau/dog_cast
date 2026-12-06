@@ -110,6 +110,73 @@ docker exec -it vigilant_mclean bash
 
 Start them in this order: P1, P2, P3, then L1 to L5. Stop them in the reverse order.
 
+### 3. Step by step: map a room, then point with a finger (worked on 2026-12-07)
+This is the run that first walked the dog by finger pointing. It uses a saved map in
+`finger_screen` (`--map-yaml`) while SLAM keeps running, so it needs no L1 tunnel.
+
+**Every laptop terminal starts with these lines.** `~/.bashrc` sets `ROS_DOMAIN_ID=16`, so
+this export is needed every time:
+```bash
+cd ~/Skoltech/dogcast/dogcast-interface
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=12
+```
+**Every Pi terminal** starts with `ssh dogzilla` and then `docker exec -it vigilant_mclean bash`,
+after step 1 of "Every session".
+
+**A. Build the map (P1, P2, L5, teleop)**
+1. **P1:** `ros2 launch bringup Navigation_bringup.launch.py`. Wait until `/scan` appears.
+2. **P2:** `bash /root/dogcast/slam/run_cartographer.sh lab2`. Keep the dog still while it
+   starts. The way the dog faces now becomes the map's +x.
+3. **L5:** `rviz2 -d nav2/dogcast.rviz`. The map and the scan show up even without Nav2.
+4. **Teleop (laptop):**
+   ```bash
+   ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args -p speed:=0.25 -p turn:=0.8
+   ```
+   - `speed 0.25` walks the dog at about 0.2 m/s. The default would be its top speed.
+   - Use `i` to walk, `j`/`l` to turn, and **`k` to stop**. Teleop bypasses the watchdog,
+     and the base keeps doing the last command, so always press `k`.
+   - Walk in short legs and stop before you turn. Cartographer has no odometry or IMU here,
+     so a fast turn bends the map.
+   - Finish where you started, so Cartographer can close the loop.
+   - **Restart P2 if:** a wall shows up twice, or the map rotates.
+5. **Save the map without stopping SLAM** (press `k` first), from the laptop:
+   ```bash
+   ssh dogzilla 'docker exec vigilant_mclean bash /root/dogcast/slam/save_map.sh lab2'
+   ```
+   Expect `[ok] saved; SLAM keeps running`.
+6. **Copy it to the laptop** and point its `image:` at the local file:
+   ```bash
+   mkdir -p maps
+   ssh dogzilla 'docker exec vigilant_mclean tar -C /root/dogcast/maps -cf - lab2.pgm lab2.yaml' | tar -C maps -xf -
+   sed -i 's#^image: .*#image: lab2.pgm#' maps/lab2.yaml
+   ```
+7. **Close teleop** (Ctrl+C) before Nav2 starts. **Leave P2 running.** The saved map is only
+   valid for this SLAM run: if P2 restarts, a new map frame starts, and you must map and save
+   again.
+
+**B. Walk by pointing (add P3, L2, L3, L4)**
+| # | Where | Command |
+|---|---|---|
+| P3 | Pi | `bash /root/dogcast/robot/dogcast_pi_extras.sh` (the watchdog: without it the dog never moves) |
+| L2 | laptop | `ros2 launch nav2/dogzilla_nav2.launch.py` (wait for `Managed nodes are active`) |
+| L3 | laptop | `python3 goal_bridge.py` |
+| L4 | laptop | `.venv/bin/python finger_screen.py --camera 0 --map-yaml maps/lab2.yaml --send udp://127.0.0.1:5005` (no ROS setup needed) |
+
+1. Hold your index finger still in the frame for 2 s to drop a pin.
+2. Give a thumbs-up to send it. The toast shows `accepted`, then `moving`, then `arrived`.
+3. Give a thumbs-down to stop.
+
+For the first goal, pin open floor 0.5 to 1 m from the dog. Watch `/plan` in rviz.
+
+**Emergency stop:** thumbs-down → Ctrl+C in L3 → Ctrl+C in L2 → lift the dog.
+
+If the dog lies down by itself, the battery is low: that is not a Nav2 fault.
+
+**C. Shut down** in reverse order: L4, L3, L2, L5, then P3, P2 and P1.
+- Ctrl+C in P2 (started with a name) saves the map again before it stops.
+- Run `sudo poweroff` on the Pi before you plug in the charger.
+
 ## Test plan: do the phases in order and do not skip one
 
 ### Phase 0: laptop checks (no robot)
@@ -208,6 +275,11 @@ with `published_frame = "base_footprint"` and TF on.
    ends. `watchdog.log` in P3's log folder shows `stop: no command`.
 2. Repeat, and turn off the laptop's Wi-Fi mid-run. **Pass:** the legs stop.
 
+Status (2026-12-07):
+- Step 1 passed on 2026-12-06: the dog stopped 0.43 to 0.53 s after the last command.
+- **Step 2 (Wi-Fi off) is still to do.** Run it before any test where the dog walks far or
+  out of reach. Stop L2 first, so Nav2 does not publish on the same topic.
+
 ### Phase 6a: Nav2 with a simulated dog (no robot)
 `nav2/fake_dog.py` walks like Yahboom's base: x 40 steps, the turn floor of 30 units, speeds
 measured on this dog, a 0.3 s gait lag, turns about `base_link`, and a ray-cast `/scan`. Use it
@@ -263,6 +335,15 @@ and `ROBOT: arrived` appears.
 Then try two pins, and a thumbs-down mid-way.
 
 **Pass:** three clean runs in a row.
+
+Status (2026-12-07):
+- First real run, following "Every session → 3": on a partial map `lab2` (`--map-yaml`),
+  finger pins walked the dog back and forth.
+- Phases 6 and 7 were not run separately.
+- Still to do:
+  - three clean runs on a full map;
+  - a thumbs-down mid-way;
+  - the live map through L1 (`--map-url`).
 
 ### Phase 9: projector test with Ilya
 - Ilya runs `finger_cursor.py --map-url ... --send udp://<laptop IP>:5005` on the Mac,
