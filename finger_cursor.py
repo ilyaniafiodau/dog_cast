@@ -8,6 +8,8 @@ Keys: q/ESC quit, f fullscreen projection, m mirror, n next camera.
 Gestures: point=move, fist=freeze cursor, thumbs-down=clear, thumbs-up=confirm.
 """
 import argparse
+from xmlrpc.client import Error as RPCError
+from xml.parsers.expat import ExpatError
 from contextlib import ExitStack
 from http.client import HTTPException
 import math
@@ -24,6 +26,7 @@ from mediapipe.tasks.python import vision
 
 import gestures as G
 from map_snapshots import MapSnapshots, fetch_snapshot
+from navigation_client import NavigationClient
 from projected_map import ProjectedMap, warp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -253,6 +256,7 @@ def main():
     map_source.add_argument("--map", default=DEFAULT_MAP,
                             help="map image to project (default: DogCast-map-ArUco.png)")
     map_source.add_argument("--map-url", help="LiDAR map HTTP snapshot URL (fixed map coordinates)")
+    map_source.add_argument("--navigation-url", help="DogCast navigation service URL through the SSH tunnel")
     ap.add_argument("--map-interval", type=float, default=5.0, metavar="SECONDS",
                     help="refresh the LiDAR background every SECONDS (default 5)")
     args = ap.parse_args()
@@ -261,10 +265,11 @@ def main():
     if args.list:
         print("Working cameras:", list_cameras() or "none")
         return
-    if args.map_url:
+    navigation = NavigationClient(args.navigation_url) if args.navigation_url else None
+    if args.map_url or navigation:
         try:
-            initial_map = fetch_snapshot(args.map_url)
-        except (OSError, ValueError, HTTPException, cv2.error) as exc:
+            initial_map = navigation.snapshot() if navigation else fetch_snapshot(args.map_url)
+        except (OSError, ValueError, HTTPException, RPCError, ExpatError, cv2.error) as exc:
             ap.error(f"cannot open LiDAR snapshot: {exc}")
         pm = ProjectedMap(initial_map, live=True)
     else:
@@ -280,14 +285,17 @@ def main():
     with ExitStack() as resources:
         landmarker = resources.enter_context(vision.HandLandmarker.create_from_options(options))
         snapshots = None
-        if args.map_url:
-            snapshots = MapSnapshots(args.map_url, args.map_interval, initial_map.shape)
+        if navigation:
+            resources.callback(navigation.close)
+        if args.map_url or navigation:
+            snapshots = MapSnapshots(args.map_url, args.map_interval, initial_map.shape,
+                                     fetch=navigation.snapshot if navigation else None)
             resources.callback(snapshots.close)
         resources.callback(cv2.destroyAllWindows)
-        run_projection(args, pm, landmarker, snapshots, resources)
+        run_projection(args, pm, landmarker, snapshots, resources, navigation)
 
 
-def run_projection(args, pm, landmarker, snapshots, resources):
+def run_projection(args, pm, landmarker, snapshots, resources, navigation=None):
     cam_index = args.camera
     if args.camera_url:
         cap = open_camera_stream(args.camera_url)
@@ -374,17 +382,36 @@ def run_projection(args, pm, landmarker, snapshots, resources):
 
         uv = warp(cam2map, [cursor])[0] if cursor is not None and cam2map is not None else None
         on_map = uv is not None and pm.inside(uv)
-        progress, pinned = dwell.update(pointing_tip if on_map else None, now)
+        if navigation:
+            receipt = navigation.poll()
+            if receipt is not None:
+                count, message = receipt
+                confirmed_pin_count += count
+                print(message, flush=True)
+                toast = (message.split(" (m):")[0], now, GREEN if count else RED)
+        can_pin = on_map and (not navigation or (map_seen and navigation.batch is None))
+        progress, pinned = dwell.update(pointing_tip if can_pin else None, now)
         if pinned:
             pins.append((float(uv[0]), float(uv[1])))
             toast = (f"GOAL PINNED map px ({uv[0]:.0f}, {uv[1]:.0f})", now, BLUE)
         if entered:
             if gesture in (G.THUMBS_DOWN, G.THUMBS_UP):
                 dwell.reset()
-            if gesture == G.THUMBS_DOWN:
+            if gesture == G.THUMBS_DOWN and navigation and navigation.future is not None:
+                toast = ("Waiting for navigation receipt", now, BLUE)
+            elif gesture == G.THUMBS_DOWN:
+                if navigation:
+                    navigation.batch = None
                 pins.clear()
                 confirmed_pin_count = 0
                 toast = ("GOALS CLEARED", now, (0, 0, 255))
+            elif gesture == G.THUMBS_UP and navigation:
+                new_pins = pins[confirmed_pin_count:]
+                if new_pins:
+                    navigation.confirm(new_pins)
+                    toast = ("Submitting pins", now, BLUE)
+                else:
+                    toast = ("No new pins to confirm", now, BLUE)
             elif gesture == G.THUMBS_UP:
                 confirmed_pin_count = len(pins)
                 toast = (f"CONFIRMED {confirmed_pin_count} goal(s)" if pins else "NO GOAL TO CONFIRM",

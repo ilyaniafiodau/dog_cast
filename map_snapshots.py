@@ -1,5 +1,7 @@
 """Read the latest LiDAR snapshot without blocking the camera loop."""
 from http.client import HTTPException
+from xml.parsers.expat import ExpatError
+from xmlrpc.client import Error as RPCError
 import logging
 import threading
 from urllib.request import urlopen
@@ -19,8 +21,8 @@ def fetch_snapshot(url):
 
 
 class MapSnapshots:
-    def __init__(self, url, interval, shape):
-        self.url = url
+    def __init__(self, url, interval, shape, *, fetch=None):
+        self.fetch = fetch or (lambda: fetch_snapshot(url))
         self.interval = interval
         self.shape = shape
         self._lock = threading.Lock()
@@ -33,10 +35,10 @@ class MapSnapshots:
         last_error = None
         while not self._stop.wait(self.interval):
             try:
-                image = fetch_snapshot(self.url)
+                image = self.fetch()
                 if image.shape != self.shape:
                     raise ValueError("map size changed; use the fixed-viewport map publisher")
-            except (OSError, ValueError, HTTPException, cv2.error) as exc:
+            except (OSError, ValueError, HTTPException, RPCError, ExpatError, cv2.error) as exc:
                 if str(exc) != last_error:
                     logging.warning("Keeping previous LiDAR map: %s", exc)
                     last_error = str(exc)

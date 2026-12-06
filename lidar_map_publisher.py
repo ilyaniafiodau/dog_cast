@@ -6,6 +6,10 @@ import cv2
 import numpy as np
 
 
+DEFAULT_BOUNDS = (-10, -7.5, 10, 7.5)
+DEFAULT_RESOLUTION = 0.05
+
+
 def render_grid(grid, bounds, resolution):
     info = grid.info
     cells = np.asarray(grid.data, dtype=np.int16).reshape(info.height, info.width)
@@ -33,9 +37,9 @@ def main():
     from sensor_msgs.msg import Image
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bounds", type=float, nargs=4, default=(-10, -7.5, 10, 7.5),
+    parser.add_argument("--bounds", type=float, nargs=4, default=DEFAULT_BOUNDS,
                         metavar=("XMIN", "YMIN", "XMAX", "YMAX"), help="viewport in map meters")
-    parser.add_argument("--resolution", default=0.05, type=float, help="meters per image pixel")
+    parser.add_argument("--resolution", default=DEFAULT_RESOLUTION, type=float, help="meters per image pixel")
     args = parser.parse_args()
     xmin, ymin, xmax, ymax = args.bounds
     if (not all(math.isfinite(v) for v in [*args.bounds, args.resolution])
