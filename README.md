@@ -79,6 +79,33 @@ You can also pass the existing `/dogcast/map_image` snapshot URL for a map with 
 origin, orientation, resolution, and dimensions. Use the included publisher for a growing
 SLAM map. An image alone carries no world coordinates.
 
+## Send confirmed goals to the robot
+
+Thumbs-up converts the pins to metres in the map frame and passes them to `--send`:
+`print` (the default), `udp://HOST:PORT` (JSON to `robot/simple_goto.py`, see `goal_link.py`)
+or `ros2` (`/goal_pose`). Thumbs-down also sends `clear`, which stops the robot. Status
+messages from the robot appear as toasts.
+
+With the live LiDAR map, metres come from the viewport of `lidar_map_publisher.py`. If you
+started it with other `--bounds` or `--resolution`, pass the same values to DogCast:
+
+```bash
+.venv/bin/python finger_cursor.py --camera-url "$camera_url" \
+  --map-url 'http://127.0.0.1:18080/snapshot?topic=/dogcast/map_image_fixed' \
+  --send udp://PI_IP:5005            # add --map-bounds XMIN YMIN XMAX YMAX if changed
+```
+
+For a saved map_server map (`mymap.yaml` + `mymap.pgm`, e.g. from Cartographer):
+
+```bash
+.venv/bin/python finger_cursor.py --map-yaml mymap.yaml --send udp://PI_IP:5005
+```
+
+Any other map has no metres, so goals stay in map pixels and are not sent. To test without
+the robot, run `python goal_listen.py` and use `--send udp://127.0.0.1:5005`; the example
+map is `resources/test_map.yaml`. Self-checks: `python map_meta.py`, `python projected_map.py`.
+The robot side is described in [robot/README.md](robot/README.md).
+
 ## Gestures
 | Gesture | Action |
 |---|---|

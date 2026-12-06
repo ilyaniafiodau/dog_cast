@@ -3,7 +3,10 @@
 The "projection" window (the map between four markers) goes on the projector. Hold your
 index fingertip steady over a map location for two seconds to pin a goal in map pixels.
 
-Usage: finger_cursor.py [--camera N | --camera-url URL] [--list] [--map IMAGE | --map-url SNAPSHOT_URL]
+Usage: finger_cursor.py [--camera N | --camera-url URL] [--list]
+                        [--map IMAGE | --map-yaml YAML | --map-url SNAPSHOT_URL]
+                        [--map-bounds XMIN YMIN XMAX YMAX] [--map-resolution M]
+                        [--send print|udp://HOST:PORT|ros2]
 Keys: q/ESC quit, f fullscreen projection, m mirror, n next camera.
 Gestures: point=move, fist=freeze cursor, thumbs-down=clear, thumbs-up=confirm.
 """
@@ -23,6 +26,9 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
 import gestures as G
+from goal_link import make_sink
+from lidar_map_publisher import DEFAULT_BOUNDS, DEFAULT_RESOLUTION
+from map_meta import load_map_yaml, map_to_bgr, meta_from_bounds
 from map_snapshots import MapSnapshots, fetch_snapshot
 from projected_map import ProjectedMap, warp
 
@@ -235,12 +241,18 @@ def draw_cursor(img, xy, color, progress, k):
             cv2.addWeighted(layer, 0.85, region, 0.15, 0, dst=region)
 
 
-def load_map(path):
-    """Read the map image to project."""
-    img = cv2.imread(path)
+def load_map(path, meta=None):
+    """Read the map image to project; a grey map_server image is recoloured for projection."""
+    img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
     if img is None:
         raise SystemExit(f"Cannot read map image: {path}")
-    return img
+    if img.ndim == 2:
+        return map_to_bgr(img, meta)
+    return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR) if img.shape[2] == 4 else img
+
+
+def fmt_m(xy):
+    return f"({xy[0]:.2f} m, {xy[1]:.2f} m)"
 
 
 def main():
@@ -250,26 +262,52 @@ def main():
     camera_source.add_argument("--camera-url", metavar="URL", help="network video stream URL")
     ap.add_argument("--list", action="store_true", help="list working cameras and exit")
     map_source = ap.add_mutually_exclusive_group()
-    map_source.add_argument("--map", default=DEFAULT_MAP,
-                            help="map image to project (default: DogCast-map-ArUco.png)")
+    map_source.add_argument("--map", help="map image to project (default: DogCast-map-ArUco.png)")
+    map_source.add_argument("--map-yaml", help="map_server yaml (e.g. mymap.yaml): goals in metres")
     map_source.add_argument("--map-url", help="LiDAR map HTTP snapshot URL (fixed map coordinates)")
     ap.add_argument("--map-interval", type=float, default=5.0, metavar="SECONDS",
                     help="refresh the LiDAR background every SECONDS (default 5)")
+    ap.add_argument("--map-bounds", type=float, nargs=4, default=DEFAULT_BOUNDS,
+                    metavar=("XMIN", "YMIN", "XMAX", "YMAX"),
+                    help="--map-url viewport in map metres, as given to lidar_map_publisher.py")
+    ap.add_argument("--map-resolution", type=float, default=DEFAULT_RESOLUTION, metavar="M",
+                    help="--map-url metres per pixel, as given to lidar_map_publisher.py")
+    ap.add_argument("--send", default="print",
+                    help="where confirmed goals go: print | udp://HOST:PORT | ros2")
     args = ap.parse_args()
     if not math.isfinite(args.map_interval) or args.map_interval <= 0:
         ap.error("--map-interval must be a positive, finite number")
+    xmin, ymin, xmax, ymax = args.map_bounds
+    if (not all(math.isfinite(v) for v in [*args.map_bounds, args.map_resolution])
+            or xmax <= xmin or ymax <= ymin or args.map_resolution <= 0):
+        ap.error("--map-bounds must increase and --map-resolution must be positive")
     if args.list:
         print("Working cameras:", list_cameras() or "none")
         return
+    meta = None  # map pixels -> metres; without it goals stay in map pixels
     if args.map_url:
         try:
             initial_map = fetch_snapshot(args.map_url)
         except (OSError, ValueError, HTTPException, cv2.error) as exc:
             ap.error(f"cannot open LiDAR snapshot: {exc}")
         pm = ProjectedMap(initial_map, live=True)
+        meta = meta_from_bounds(args.map_bounds, args.map_resolution)
+        if (pm.w, pm.h) != (meta.width, meta.height):
+            print(f"warning: the LiDAR map is {pm.w}x{pm.h} px but --map-bounds and "
+                  f"--map-resolution describe {meta.width}x{meta.height} px. Pass the values "
+                  "given to lidar_map_publisher.py. Goals stay in map pixels.")
+            meta = None
     else:
-        is_dogcast_map = os.path.realpath(args.map) == os.path.realpath(DEFAULT_MAP)
-        pm = ProjectedMap(load_map(args.map), replace_embedded_markers=is_dogcast_map)
+        meta = load_map_yaml(args.map_yaml) if args.map_yaml else None
+        map_path = args.map or (meta.image_path if meta else DEFAULT_MAP)
+        is_dogcast_map = os.path.realpath(map_path) == os.path.realpath(DEFAULT_MAP)
+        pm = ProjectedMap(load_map(map_path, meta), replace_embedded_markers=is_dogcast_map)
+        if meta and (pm.w, pm.h) != (meta.width, meta.height):
+            raise SystemExit(f"{map_path} is {pm.w}x{pm.h} px but {args.map_yaml} describes "
+                             f"{meta.width}x{meta.height} px")
+    sink = make_sink(args.send)
+    if meta is None and args.send != "print":
+        print("warning: the map has no metres, so goals will not be sent")
     if not os.path.exists(MODEL):
         raise SystemExit(f"Missing model file: {MODEL}")
     options = vision.HandLandmarkerOptions(
@@ -284,10 +322,10 @@ def main():
             snapshots = MapSnapshots(args.map_url, args.map_interval, initial_map.shape)
             resources.callback(snapshots.close)
         resources.callback(cv2.destroyAllWindows)
-        run_projection(args, pm, landmarker, snapshots, resources)
+        run_projection(args, pm, meta, sink, landmarker, snapshots, resources)
 
 
-def run_projection(args, pm, landmarker, snapshots, resources):
+def run_projection(args, pm, meta, sink, landmarker, snapshots, resources):
     cam_index = args.camera
     if args.camera_url:
         cap = open_camera_stream(args.camera_url)
@@ -377,7 +415,8 @@ def run_projection(args, pm, landmarker, snapshots, resources):
         progress, pinned = dwell.update(pointing_tip if on_map else None, now)
         if pinned:
             pins.append((float(uv[0]), float(uv[1])))
-            toast = (f"GOAL PINNED map px ({uv[0]:.0f}, {uv[1]:.0f})", now, BLUE)
+            where = fmt_m(meta.px_to_world(*uv)) if meta else f"map px ({uv[0]:.0f}, {uv[1]:.0f})"
+            toast = (f"GOAL PINNED {where}", now, BLUE)
         if entered:
             if gesture in (G.THUMBS_DOWN, G.THUMBS_UP):
                 dwell.reset()
@@ -385,12 +424,20 @@ def run_projection(args, pm, landmarker, snapshots, resources):
                 pins.clear()
                 confirmed_pin_count = 0
                 toast = ("GOALS CLEARED", now, (0, 0, 255))
+                sink.clear()
             elif gesture == G.THUMBS_UP:
                 confirmed_pin_count = len(pins)
                 toast = (f"CONFIRMED {confirmed_pin_count} goal(s)" if pins else "NO GOAL TO CONFIRM",
                          now, GREEN)
                 print("goals (map px):", [(round(u, 1), round(v, 1)) for u, v in pins])
+                if meta and pins:
+                    goals_m = [meta.px_to_world(u, v) for u, v in pins]
+                    print("goals (map m):", [(round(x, 2), round(y, 2)) for x, y in goals_m])
+                    sink.send_goals(goals_m)
             print("gesture:", gesture)
+        for st in sink.poll_status():
+            print("robot:", st)
+            toast = (f"ROBOT: {st.get('state')}", now, (255, 255, 255))
 
         fps = 0.9 * fps + 0.1 / max(now - last, 1e-3)
         last = now
