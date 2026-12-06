@@ -2,8 +2,8 @@
 
 Every transport offers send_goals(goals), clear() and poll_status(); pick one with make_sink:
   "print"           print only (default)
-  "udp://HOST:PORT" JSON datagrams to robot/simple_goto.py
-  "ros2"            geometry_msgs/PoseStamped on /goal_pose (Stage D, needs rclpy)
+  "udp://HOST:PORT" JSON datagrams to goal_bridge.py (Nav2) or robot/simple_goto.py
+  "ros2"            geometry_msgs/PoseStamped on /goal_pose (needs rclpy; no status)
 
 UDP protocol (one JSON object per datagram, version 1):
   -> {"v": 1, "type": "goals", "seq": N, "frame": "map", "goals": [{"x": .., "y": ..}, ...]}

@@ -82,9 +82,29 @@ SLAM map. An image alone carries no world coordinates.
 ## Send confirmed goals to the robot
 
 Thumbs-up converts the pins to metres in the map frame and passes them to `--send`:
-`print` (the default), `udp://HOST:PORT` (JSON to `robot/simple_goto.py`, see `goal_link.py`)
-or `ros2` (`/goal_pose`). Thumbs-down also sends `clear`, which stops the robot. Status
-messages from the robot appear as toasts.
+`print` (the default), `udp://HOST:PORT` (JSON, see `goal_link.py`) or `ros2` (`/goal_pose`).
+Thumbs-down also sends `clear`, which stops the robot. Status messages from the robot appear
+as toasts.
+
+### Nav2 on the SLAM map
+
+`goal_bridge.py` runs on a ROS 2 Humble machine that sees the robot's Nav2 (same
+`ROS_DOMAIN_ID`). It needs `sudo apt install ros-humble-nav2-msgs`.
+
+```bash
+python3 goal_bridge.py                    # listens on UDP 5005
+```
+
+It receives the goals over UDP, so the interface needs no ROS and can run on the Mac. The
+bridge sends the goals one by one to the `navigate_to_pose` action. Each goal faces along the
+path from the previous goal, or from the robot for the first one. New goals replace the
+current ones, and thumbs-down cancels the navigation. Status goes back as toasts:
+`accepted`, `moving` (once per goal), `arrived` and `aborted`. Ctrl+C on the bridge cancels the
+navigation, because Yahboom's base keeps the last `/cmd_vel` with no timeout. Use
+`--base-frame` if the robot frame is not `base_link`.
+
+Without SLAM, `udp://PI_IP:5005` goes to `robot/simple_goto.py` instead: dead reckoning from
+a taped start pose.
 
 With the live LiDAR map, metres come from the viewport of `lidar_map_publisher.py`. If you
 started it with other `--bounds` or `--resolution`, pass the same values to DogCast:
@@ -92,7 +112,7 @@ started it with other `--bounds` or `--resolution`, pass the same values to DogC
 ```bash
 .venv/bin/python finger_cursor.py --camera-url "$camera_url" \
   --map-url 'http://127.0.0.1:18080/snapshot?topic=/dogcast/map_image_fixed' \
-  --send udp://PI_IP:5005            # add --map-bounds XMIN YMIN XMAX YMAX if changed
+  --send udp://BRIDGE_HOST:5005      # add --map-bounds XMIN YMIN XMAX YMAX if changed
 ```
 
 For a saved map_server map (`mymap.yaml` + `mymap.pgm`, e.g. from Cartographer):
