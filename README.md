@@ -19,6 +19,80 @@ Keys: `q`/`Esc` quit · `f` fullscreen projection · `m` mirror · `n` next came
 The projected cursor follows the index fingertip in camera coordinates. Point close to the projection surface for accurate placement.
 Tune `DWELL_START_RADIUS`, `DWELL_END_RADIUS` and the One Euro filter params in `finger_cursor.py`.
 
+## Bring up DOGZILLA in Docker
+
+On the DOGZILLA, ROS 2 Humble runs on the Pi 5 in the Docker container `vigilant_mclean`,
+with host networking and `ROS_DOMAIN_ID=12`.
+
+### Before you start
+- Charge the dog. Run `sudo poweroff` on the Pi before you plug in the charger.
+- The battery must be above 30 %. Below that, the dog lies down by itself.
+- Set up the SSH alias: in `~/.ssh/config`, add `Host dogzilla`, with `HostName` set to the
+  IP shown on the dog's OLED and `User pi`. Then run `ssh-copy-id dogzilla` once.
+
+### 1. Free the serial port and start the container (once per boot)
+```bash
+ssh dogzilla
+sh ~/DOGZILLA/app_dogzilla/kill_dogzilla.sh   # Yahboom's boot app holds the serial port and camera
+pkill -f oled_dogzilla.py                     # the OLED battery reader also holds the serial port
+sudo fuser -v /dev/ttyAMA0                    # expect no output
+docker start vigilant_mclean
+```
+
+### 2. Copy the DogCast code into the container (after each code change)
+`docker cp` fails on this container because of its `/dev/myspeech` mount, so stream a tar
+through `docker exec` instead:
+```bash
+# laptop, in dogcast-interface/
+rsync -av --exclude .venv --exclude __pycache__ ./ dogzilla:~/dogcast/
+ssh dogzilla 'docker exec vigilant_mclean mkdir -p /root/dogcast && tar -C ~/dogcast --exclude=.git --exclude=__pycache__ -cf - . | docker exec -i vigilant_mclean tar -C /root/dogcast -xf -'
+```
+
+### 3. Open a terminal in the container, and start the robot
+Each Pi terminal opens a shell in the container. The container's `.bashrc` sets the ROS
+domain:
+```bash
+ssh dogzilla
+docker exec -it vigilant_mclean bash
+```
+
+| Terminal | Command | What it starts |
+|---|---|---|
+| P1 | `ros2 launch bringup Navigation_bringup.launch.py` | Yahboom bringup: the lidar on `/scan`, the legs on `/cmd_vel`, the robot's TF |
+| P2 | `bash /root/dogcast/slam/run_cartographer.sh [MAP_NAME]` | Cartographer SLAM: `/map`, and the TF `map → odom → base_footprint` |
+| P3 | `bash /root/dogcast/robot/dogcast_pi_extras.sh` | the `/cmd_vel` watchdog, the map image publisher, and `web_video_server` |
+
+Start them in this order, P1 → P2 → P3. Keep the dog still while P2 starts.
+
+To stop, press Ctrl+C in P3, then P2, then P1. If P2 was started with a name, its Ctrl+C saves
+the map to `/root/dogcast/maps/` first.
+
+To leave the container, run `exit`: the container keeps running. To stop it, run
+`docker stop vigilant_mclean`.
+
+### 4. Check from the laptop
+```bash
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=12           # must match the container's domain
+ros2 topic hz /scan               # about 10 Hz
+ros2 run tf2_ros tf2_echo map base_footprint   # once P2 is running
+```
+If the laptop sees no topics:
+- check `echo $ROS_DOMAIN_ID` on both sides;
+- check that the Wi-Fi network does not block multicast.
+
+### 5. Drive by hand (optional)
+```bash
+ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args -p speed:=0.25 -p turn:=0.8
+```
+Teleop does not pass through the watchdog, and the base keeps doing the last command. Always
+press `k` to stop.
+
+Never drive by hand while Nav2 is running.
+
+For the next steps (save a map, Nav2, pointing with a finger), see [RUNBOOK.md](RUNBOOK.md),
+"Every session → 3".
+
 ## Project an image without the webcam
 
 ```bash
