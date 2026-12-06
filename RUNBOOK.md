@@ -208,6 +208,30 @@ with `published_frame = "base_footprint"` and TF on.
    ends. `watchdog.log` in P3's log folder shows `stop: no command`.
 2. Repeat, and turn off the laptop's Wi-Fi mid-run. **Pass:** the legs stop.
 
+### Phase 6a: Nav2 with a simulated dog (no robot)
+`nav2/fake_dog.py` walks like Yahboom's base: x 40 steps, the turn floor of 30 units, speeds
+measured on this dog, a 0.3 s gait lag, turns about `base_link`, and a ray-cast `/scan`. Use it
+to try Nav2 settings before the real dog. Run each line in its own terminal, with
+`ROS_DOMAIN_ID=77` so nothing reaches the robot:
+```bash
+python3 nav2/fake_dog.py --map maps/phase4.yaml          # start pose 0 0 0 = where SLAM started
+python3 robot/cmd_vel_watchdog.py                          # same relay as on the Pi
+ros2 launch nav2/dogzilla_nav2.launch.py
+python3 goal_bridge.py
+.venv/bin/python finger_screen.py --map-yaml maps/phase4.yaml --send udp://127.0.0.1:5005
+rviz2 -d nav2/dogcast.rviz
+```
+**Pass:** each goal ends `arrived`, and the dog in rviz walks without zigzagging.
+
+Results on `maps/phase4.yaml`, 5 goals of 1 to 5 m (2026-12-06):
+
+| Setting | Arrived | Left/right flips per goal | Walking with a turn |
+|---|---|---|---|
+| no turn deadband | 5/5 | 43 to 105 | 100 % |
+| watchdog `--turn-deadband 0.2` (the default) | 5/5 | 0 to 3 | 8 to 15 % |
+| same, dog 40 % slower and turning 25 % slower | 5/5 | 1 to 3 | 6 to 11 % |
+| `--turn-deadband 0.4` | 2/5 | up to 138 (stuck) | 0 % |
+
 ### Phase 6: Nav2 on the real robot (open floor; P1 to P3, L2, L5)
 In rviz, use **Nav2 Goal**:
 1. a goal 0.5 m straight ahead;
@@ -215,9 +239,11 @@ In rviz, use **Nav2 Goal**:
 
 **Pass:** the dog stops within 0.25 m of each goal, without spinning in place forever.
 
-Tuning, in `nav2/dogzilla_nav2.yaml`:
-- **Overshoots turns or weaves:** lower `desired_linear_vel`, or raise
-  `rotate_to_heading_min_angle`.
+Tuning, in `nav2/dogzilla_nav2.yaml` (try a change in phase 6a first):
+- **Weaves left and right while walking:** raise the watchdog's `--turn-deadband` a little
+  (0.25 to 0.3; 0.4 was too much in the simulation). Restart P3 with
+  `python3 /root/dogcast/robot/cmd_vel_watchdog.py --turn-deadband 0.25` in place of the script's copy.
+- **Overshoots turns:** lower `desired_linear_vel`, or raise `rotate_to_heading_min_angle`.
 - **Never settles on the heading:** raise `yaw_goal_tolerance`.
 - **Stops short:** raise `min_approach_linear_velocity`, which must stay above 0.05.
 
@@ -250,6 +276,7 @@ Then try two pins, and a thumbs-down mid-way.
 - `goal_bridge.py`: UDP goals → Nav2 `navigate_to_pose`, with status back. Runs on the laptop.
 - `nav2/dogzilla_nav2.launch.py`, `nav2/dogzilla_nav2.yaml`: Nav2 without map_server.
 - `nav2/fake_slam.py`: a stand-in for Cartographer in phase 2.
+- `nav2/fake_dog.py`: a simulated dog that walks like Yahboom's base, for phase 6a.
 - `nav2/dogcast.rviz`: rviz view from above on `map`: SLAM map, both costmaps, `/plan` (green),
   the path the controller follows (blue), footprint, `/scan` (red), TF, and the Nav2 panel. The
   **Nav2 Goal** tool sends a goal straight to Nav2 (phase 6). The RobotModel display is off; turn it

@@ -11,8 +11,9 @@
 # Yahboom's base turns a Twist into gait steps as value x 40 (yahboom_base/base.py):
 # - if |vx|, |vy| and |wz| are all below 0.05 it calls stop(), so keep moving speeds above 0.05;
 # - any non-zero turn below 30 steps becomes 30, i.e. |wz| below about 0.75 rad/s turns
-#   at about 0.75 anyway, so in-place rotations use 0.8.
-# Tune these in phase 6 of RUNBOOK.md.
+#   at about 0.75 anyway, so in-place rotations use 0.8. The watchdog drops turns below
+#   0.2 rad/s while the dog walks, so small corrections do not make it zigzag.
+# Try changes with nav2/fake_dog.py first (RUNBOOK.md, phase 6a), then on the dog (phase 6).
 
 bt_navigator:
   ros__parameters:
