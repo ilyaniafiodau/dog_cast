@@ -2,6 +2,10 @@
 
 Webcam → MediaPipe Hand Landmarker → index fingertip drives a cursor on a projected map.
 
+To run the whole pipeline (pointing → Nav2 on the live SLAM map → the dog walks), see
+[RUNBOOK.md](RUNBOOK.md). Without a projector, use `finger_screen.py`: the map appears on the
+laptop screen, and the laptop webcam watches your hand.
+
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # once
 # model: https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task

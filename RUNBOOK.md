@@ -1,0 +1,238 @@
+# DogCast runbook: pointing → Nav2 on the live SLAM map → the dog walks
+
+This runbook covers running and testing the whole pipeline, one terminal at a time. It works
+without a projector. The laptop runs Ubuntu 22.04 with ROS 2 Humble. The robot is the
+DOGZILLA, a Pi 5 running ROS 2 in the Docker container `vigilant_mclean`.
+
+```
+ Pi 5 (container vigilant_mclean, ROS_DOMAIN_ID=12)            Laptop (ROS_DOMAIN_ID=12)
+ P1 bringup: /scan, /cmd_vel -> legs, TF       <-- Wi-Fi -->   L2 Nav2 -> /dogcast/cmd_vel_nav
+ P2 Cartographer: /map, TF map->odom->base                     L3 goal_bridge.py  (UDP 5005 -> Nav2)
+ P3 dogcast_pi_extras.sh:                                       L4 finger_screen.py (webcam, map on screen)
+    lidar_map_publisher -> /dogcast/map_image_fixed            L1 SSH tunnel 18080 -> Pi 8080
+    web_video_server (127.0.0.1:8080)                          L5 rviz2 + checks
+    cmd_vel_watchdog: /dogcast/cmd_vel_nav -> /cmd_vel
+```
+
+## Projector or laptop screen?
+| | `finger_cursor.py` (projector) | `finger_screen.py` (laptop screen) |
+|---|---|---|
+| Where the map appears | Projected, with four ArUco markers | A window on the laptop screen |
+| Camera | Sees the projection and the hand (e.g. the dog's camera) | Laptop webcam facing the user |
+| Fingertip → map | Homography from the markers: you touch the real spot | A box in the mirrored camera image spans the map, like an air mouse |
+| Gestures, dwell, confirmation, sending | Same | Same code |
+| Valid for pointing experiments | Yes | No: use it only to test the pipeline |
+
+A laptop webcam cannot see the laptop's own screen. With it, `finger_cursor.py` shows
+`Map: not found` and never pins. Use `finger_screen.py` instead.
+
+## Controls
+- **Point** with the index finger inside the blue box: moves the red cursor.
+- **Hold still for 2 s**: pins a blue goal. The toast shows the goal in metres.
+- **Thumbs-up**: confirms. The goals go to Nav2 one by one. The toasts show `accepted`, then
+  `moving`, then `arrived`.
+- **Thumbs-down**: clears the pins and cancels the navigation. The dog stops.
+- **Fist**: freezes the cursor.
+- **Keys** (in the `map` window): `q` quit, `f` fullscreen, `m` mirror.
+
+**Emergency stop**, fastest first:
+1. Thumbs-down.
+2. Ctrl+C in L3 (the bridge cancels the goal).
+3. Ctrl+C in L2 (Nav2 stops sending; the watchdog stops the dog within 0.5 s).
+4. Publish a zero command: `ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist "{}"`
+5. Ctrl+C in P1.
+6. Lift the dog.
+
+**Manual driving** (for mapping): `ros2 run teleop_twist_keyboard teleop_twist_keyboard`.
+- It publishes to `/cmd_vel` directly, and the base keeps the last command, so **always
+  press `k` to stop**.
+- Never drive with teleop while Nav2 is navigating.
+
+## One-time setup
+
+### Laptop
+```bash
+sudo apt install ros-humble-navigation2 ros-humble-nav2-bringup ros-humble-nav2-msgs
+cd dogcast-interface
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+```
+Every laptop terminal that uses ROS needs:
+```bash
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=12
+```
+The robot's container sets 12. Check yours with `echo $ROS_DOMAIN_ID`.
+
+### SSH to the Pi
+Add `Host dogzilla` (HostName = the IP on the dog's OLED, User pi) to `~/.ssh/config`. Then
+run `ssh-copy-id dogzilla` once.
+
+### Copy the DogCast code into the container (after each code change)
+```bash
+# laptop, in dogcast-interface/
+rsync -av --exclude .venv --exclude __pycache__ ./ dogzilla:~/dogcast/
+# Pi (the container must be running: see "Every session" step 1)
+ssh dogzilla 'docker cp ~/dogcast vigilant_mclean:/root/'
+```
+
+## Every session
+
+### 1. Pi: free the serial port and start the container
+- Charge first. Plugging in the charger cuts the Pi's power, so run `sudo poweroff` before
+  charging.
+- The battery must be above 30 %.
+
+```bash
+ssh dogzilla
+sh ~/DOGZILLA/app_dogzilla/kill_dogzilla.sh   # boot app (holds serial + camera)
+pkill -f oled_dogzilla.py                     # OLED battery reader (holds serial)
+sudo fuser -v /dev/ttyAMA0                    # expect nothing
+docker start vigilant_mclean
+```
+Each Pi terminal below opens a shell in the container:
+```bash
+ssh dogzilla
+docker exec -it vigilant_mclean bash
+```
+
+### 2. Terminals
+| # | Where | Command |
+|---|---|---|
+| P1 | Pi | `ros2 launch bringup Navigation_bringup.launch.py` |
+| P2 | Pi | Cartographer and its occupancy grid node: see phase 4 |
+| P3 | Pi | `bash /root/dogcast/robot/dogcast_pi_extras.sh` |
+| L1 | laptop | `ssh -N -L 127.0.0.1:18080:127.0.0.1:8080 dogzilla` |
+| L2 | laptop | `ros2 launch nav2/dogzilla_nav2.launch.py` |
+| L3 | laptop | `python3 goal_bridge.py` |
+| L4 | laptop | `.venv/bin/python finger_screen.py --camera 0 --map-url 'http://127.0.0.1:18080/snapshot?topic=/dogcast/map_image_fixed' --send udp://127.0.0.1:5005` |
+| L5 | laptop | `rviz2` (Fixed Frame `map`; add Map `/map`, LaserScan `/scan`, TF, Path `/plan`), plus checks |
+
+Start them in this order: P1, P2, P3, then L1 to L5. Stop them in the reverse order.
+
+## Test plan: do the phases in order and do not skip one
+
+### Phase 0: laptop checks (no robot)
+```bash
+.venv/bin/python map_meta.py && .venv/bin/python projected_map.py && .venv/bin/python finger_screen.py --selfcheck
+```
+**Pass:** all three print `self-check ok`.
+
+### Phase 1: `finger_screen` alone (no robot)
+1. `.venv/bin/python finger_screen.py --map-yaml resources/test_map.yaml --send print`
+   **Pass when:**
+   - the cursor reaches every corner of the map while your finger stays in the blue box;
+   - a 2 s hold pins a goal, and the toast shows metres. The room is about 6 × 4 m, with its
+     corner at (−0.5 m, 0 m);
+   - thumbs-up prints `send: {... "goals": [...]}`;
+   - thumbs-down prints `send: {... "type": "clear"}`.
+2. Run `python3 goal_listen.py` in a second terminal, then repeat with
+   `--send udp://127.0.0.1:5005`. **Pass:** toasts `ROBOT: accepted` and `ROBOT: aborted`
+   appear (fake replies).
+
+If the cursor jitters, tune the One Euro filter in `finger_cursor.py`. If reaching the map's
+edges is tiring, try a larger box, e.g. `--active 0.1 0.1 0.9 0.8`.
+
+### Phase 2: Nav2 dry run (no robot, 5 terminals)
+`nav2/fake_slam.py` stands in for Cartographer. It publishes the test map on `/map` and a
+fixed robot pose.
+1. `python3 nav2/fake_slam.py --pose 0.5 0.5 0`
+2. `ros2 launch nav2/dogzilla_nav2.launch.py`. Wait for `Managed nodes are active`.
+3. `python3 goal_bridge.py`
+4. `.venv/bin/python finger_screen.py --map-yaml resources/test_map.yaml --send udp://127.0.0.1:5005`
+5. `ros2 topic echo /dogcast/cmd_vel_nav` and `rviz2`
+
+Pin a goal in free space, then give a thumbs-up. **Pass when:**
+- the toasts show `accepted` and then `moving`;
+- rviz shows a path on `/plan`;
+- velocity commands appear in terminal 5. The pose is fixed, so they never end;
+- thumbs-down gives `aborted: cleared`, and the commands stop.
+
+If the global costmap stays empty, check `ros2 topic info -v /map`; the QoS must be
+compatible.
+
+### Phase 3: robot connectivity (robot on the floor, not walking; P1 + L5)
+On the laptop, run `ros2 topic list` and `ros2 topic hz /scan`.
+
+**Pass:** `/scan` arrives at about 10 Hz over Wi-Fi.
+
+If nothing shows up:
+- check that `ROS_DOMAIN_ID` is 12 on both sides;
+- check that the router allows multicast;
+- try the laptop on the dog's own hotspot.
+
+### Phase 4: SLAM (P1, P2, L5)
+1. **Find how Ilya runs Cartographer.** His config `dogzilla.lua` was read from a temporary
+   folder `/tmp/dogcast-slam-*`, which no longer exists. Ask Ilya for his command. In the
+   container, also check:
+   ```bash
+   find / -name "*.lua" -not -path "/opt/ros/*" -not -path "/proc/*" 2>/dev/null
+   ```
+   If neither turns anything up, write a config from Yahboom's `dog_2d.lua` with these
+   settings:
+   - `provide_odom_frame = true`, `published_frame = "base_footprint"`
+   - `use_odometry = false`, `use_imu_data = false`
+   - occupancy grid resolution 0.05
+2. **Start it in P2.** On the laptop, run:
+   ```bash
+   ros2 run tf2_tools view_frames   # writes frames_*.pdf
+   ros2 topic info -v /map           # QoS of /map
+   ```
+   **Pass when:**
+   - the PDF shows `map → odom → base_footprint → base_link`;
+   - `/map` grows in rviz while you drive slowly with teleop (press `k` to stop).
+3. **If there is no `odom` frame,** set `local_costmap.global_frame` and
+   `behavior_server.global_frame` to `map` in `nav2/dogzilla_nav2.yaml`.
+
+### Phase 5: watchdog (lift the dog so its legs are off the ground; P1 + P3)
+1. On the laptop:
+   ```bash
+   timeout 2 ros2 topic pub -r 10 /dogcast/cmd_vel_nav geometry_msgs/msg/Twist "{linear: {x: 0.1}}"
+   ```
+   **Pass:** the legs step while the command runs and stop within about 0.5 s after it
+   ends. `watchdog.log` in P3's log folder shows `stop: no command`.
+2. Repeat, and turn off the laptop's Wi-Fi mid-run. **Pass:** the legs stop.
+
+### Phase 6: Nav2 on the real robot (open floor; P1 to P3, L2, L5)
+In rviz, use **Nav2 Goal**:
+1. a goal 0.5 m straight ahead;
+2. a goal 1 m away that needs a turn.
+
+**Pass:** the dog stops within 0.25 m of each goal, without spinning in place forever.
+
+Tuning, in `nav2/dogzilla_nav2.yaml`:
+- **Overshoots turns or weaves:** lower `desired_linear_vel`, or raise
+  `rotate_to_heading_min_angle`.
+- **Never settles on the heading:** raise `yaw_goal_tolerance`.
+- **Stops short:** raise `min_approach_linear_velocity`, which must stay above 0.05.
+
+### Phase 7: bridge with the robot (+ L3)
+```bash
+python3 -c "from goal_link import make_sink; s = make_sink('udp://127.0.0.1:5005'); s.send_goals([(0.5, 0.0)])"
+```
+Use a goal in front of the dog. **Pass when:**
+- L3 logs `accepted`, then `moving`, then `arrived`, and the dog walks there;
+- sending `s.clear()` mid-way stops the dog;
+- Ctrl+C in L3 mid-way stops the dog.
+
+### Phase 8: full pipeline (8 terminals)
+Use `finger_screen` on the live map. Pin one goal and give a thumbs-up. The dog walks there,
+and `ROBOT: arrived` appears.
+
+Then try two pins, and a thumbs-down mid-way.
+
+**Pass:** three clean runs in a row.
+
+### Phase 9: projector test with Ilya
+- Ilya runs `finger_cursor.py --map-url ... --send udp://<laptop IP>:5005` on the Mac,
+  unchanged.
+- L2 and L3 keep running on this laptop, so the Mac needs no ROS.
+- UDP port 5005 must be open on the laptop.
+
+## Files
+- `finger_screen.py`: pointing on the laptop screen (this runbook).
+- `finger_cursor.py`: pointing at the projection (Ilya).
+- `goal_bridge.py`: UDP goals → Nav2 `navigate_to_pose`, with status back. Runs on the laptop.
+- `nav2/dogzilla_nav2.launch.py`, `nav2/dogzilla_nav2.yaml`: Nav2 without map_server.
+- `nav2/fake_slam.py`: a stand-in for Cartographer in phase 2.
+- `robot/cmd_vel_watchdog.py`, `robot/dogcast_pi_extras.sh`: Pi side, in the container.
+- `lidar_map_publisher.py`: `/map` → a fixed-viewport image for the interfaces (Ilya).
