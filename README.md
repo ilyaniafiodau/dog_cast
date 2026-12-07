@@ -12,7 +12,7 @@ By default the app projects `resources/DogCast-map-ArUco.png` with four larger A
 
 Options: `--camera N` choose a local device · `--camera-url URL` use a network stream · `--list` show working local cameras · `--map IMAGE` choose a different map.
 Keys: `q`/`Esc` quit · `f` fullscreen projection · `m` mirror · `n` next camera.
-The projected cursor follows the index fingertip in camera coordinates. Point close to the projection surface for accurate placement.
+Once calibrated, the cursor and dwell ring use the same smoothed fingertip position on the projection. A five-frame median suppresses isolated jumps before the One Euro filter smooths smaller movements. Point close to the projection surface for accurate placement.
 Tune `DWELL_START_RADIUS`, `DWELL_END_RADIUS` and the One Euro filter params in `finger_cursor.py`.
 
 ## Project an image without the webcam
@@ -83,153 +83,73 @@ SLAM map. An image alone carries no world coordinates.
 | Gesture | Action |
 |---|---|
 | Index finger out | Move the red cursor |
-| Hold your pointing fingertip steady on the map for 2 seconds | Pin one blue goal. The blue ring shows progress as the allowed drift from your starting position grows. If you move away or stop pointing, return within the saved tolerance in 1 second to resume. The interruption adds no progress. You can also start a fresh hold at another spot. |
+| Hold your pointing fingertip steady on the map for 1 second | Pin one blue goal. The blue ring shows progress as the allowed drift from your starting position grows. If you move away or stop pointing, return within the saved tolerance in 1 second to resume. The interruption adds no progress. You can also start a fresh hold at another spot. |
 | Fist | Park the cursor and turn it grey |
 | No recognized gesture | Hide the cursor |
-| Thumbs down (four fingers curled) | Clear all pinned goals |
+| Thumbs down (four fingers curled) | Clear the pins. In navigation mode, cancel the route and return to the pose at confirmation. |
 | Thumbs up | Confirm all pinned goals and turn them green |
 
 Gesture logic lives in `gestures.py` (rule-based on landmarks, 3-frame debounce).
 
-## Navigate Dogzilla to confirmed pins
+## Use the dog camera and navigate on a live map
 
-The Mac runs the camera, projector and gesture UI. Run the navigation service on the
-Linux host that can see the robot's ROS 2 Humble graph. Yahboom's Pi 5 instructions
-use the Pi for drivers and a Linux VM with the vendor workspace for localization and
-Nav2. A Pi/container with those packages and enough resources can fill both roles.
-The Mac only needs its existing DogCast Python environment and SSH.
+Inside the Pi container, run the hardware drivers, LiDAR odometry and camera stream.
+Start `python3 /root/launch_pi_navigation.py --live-map` with Humble SLAM Toolbox and Regulated Pure Pursuit installed.
+This uses LiDAR to update the same occupancy grid that Nav2 plans on. Start
+`python3 /root/dogzilla_navigation.py --execute` and forward the camera
+and navigation ports to 18080 and 18765 on the Mac. Start the projector once with
+`.venv/bin/python finger_cursor.py --dogzilla`. The app uses the dog's MJPEG camera
+and refreshes the projected grid every two seconds. Robot position still updates
+every half second. The dog silhouette marks the current position. If the pose feed
+drops, a gray silhouette marks the last known position until tracking resumes.
 
-1. **Start the hardware drivers.** On the Pi 5, use the existing Humble container
-   (your setup notes use `docker exec -it vigilant_mclean bash`), source its ROS
-   environment and run:
+The light green tint shows known floor connected to Dogzilla in Nav2's global costmap.
+Choose pins in that area. Local clearance and changes in obstacles can still affect a route.
 
-   ```bash
-   ros2 launch bringup Navigation_bringup.launch.py
-   ```
+A thumbs-up sends the pins in placement order. Pins within 25 cm of the robot
+are treated as reached. A thumbs-down clears the pins, cancels the active goal and
+plans a return to the position and heading recorded at confirmation. Use the
+terminal stop for holding the robot stationary.
 
-2. **Prepare a matching saved map.** You need the Cartographer state
-   (`.pbstream`) and its exported occupancy map (`.yaml` and referenced `.pgm`).
-   If you already have this set, continue to step 3. To save your current mapping
-   session, run the following in a sourced ROS terminal. Check the active trajectory
-   ID and substitute it for 0 if necessary. Choose a new writable filename visible
-   to the Cartographer process. Run the conversion where the saved file is available.
+```bash
+ros2 service call /dogcast/stop std_srvs/srv/Trigger '{}'
+# Once the route has canceled, clear the stop to allow new confirmations.
+ros2 service call /dogcast/resume std_srvs/srv/Trigger '{}'
+```
 
-   ```bash
-   ros2 service call /get_trajectory_states cartographer_ros_msgs/srv/GetTrajectoryStates '{}'
-   ros2 service call /finish_trajectory cartographer_ros_msgs/srv/FinishTrajectory '{trajectory_id: 0}'
-   ros2 service call /write_state cartographer_ros_msgs/srv/WriteState \
-     "{filename: '/home/yahboom/yahboomcar_ws/maps/dogcast.pbstream'}"
-   ros2 run cartographer_ros cartographer_pbstream_to_ros_map \
-     -pbstream_filename=/home/yahboom/yahboomcar_ws/maps/dogcast.pbstream \
-     -map_filestem=/home/yahboom/yahboomcar_ws/maps/dogcast -resolution=0.05
-   ```
+Run those commands in the Pi's sourced ROS container on domain 12. The launcher
+routes Nav2's velocities through `dogcast_motion.py`. The bridge requires it to be
+the sole publisher on `/cmd_vel`. Use the projector or the bridge terminal to check
+route results. If the Mac stops checking in, the bridge stops the route.
 
-   If mapping ran on the Pi, copy the three files to the navigation host, keep the
-   YAML and PGM together, and use their actual paths below. Stop the mapping and
-   occupancy grid nodes before starting saved-map navigation. Keep the drivers running.
+## Navigate Dogzilla on a saved map
 
-3. **Start localization and Nav2.** On the navigation host, open two terminals.
-   In each, run `source /opt/ros/humble/setup.bash` and
-   `source ~/yahboomcar_ws/install/setup.bash`. Run one launch per terminal:
+Use the same Pi setup with the hardware drivers, LiDAR odometry, camera and motion
+relay. Supply a saved occupancy map YAML with its referenced image in the Pi
+container. Give the launch the robot's actual starting X and Y in metres and yaw in
+radians, or omit `--initial-pose` and initialize AMCL using **2D Pose Estimate** in RViz.
 
-   ```bash
-   ros2 launch yahboom_dog_cartographer localization_imu_odom.launch.py \
-     load_state_filename:="$HOME/yahboomcar_ws/maps/dogcast.pbstream"
-   ```
+```bash
+python3 /root/launch_pi_navigation.py /root/dogcast-maps/dogcast.yaml --initial-pose 0 0 0
+python3 /root/dogzilla_navigation.py --execute  # separate terminal
+```
 
-   ```bash
-   ros2 launch yahboom_dog_navigation2 navigation2.launch.py use_sim_time:=False \
-     map:="$HOME/yahboomcar_ws/maps/dogcast.yaml"
-   ```
+Use `0 0 0` when the dog is at the map origin facing along positive X. Check that the
+robot pose and scan line up with the saved map and that `/bt_navigator` is active.
+Use the same tunnels and `finger_cursor.py --dogzilla` launch. For coordinate preview,
+start the bridge without the `--execute` flag.
 
-   In a third sourced terminal on that host, check the graph:
+If you need to export a Cartographer map, run the following in a sourced ROS terminal
+while mapping is still running. Check the active trajectory ID and use it in the
+finish command. Change the example stem to a writable path on the Cartographer host.
 
-   ```bash
-   ros2 topic info /map --verbose
-   ros2 run tf2_ros tf2_echo map base_link
-   # After transforms appear, press Ctrl-C to return to the shell.
-   ros2 action list -t
-   ros2 action info /navigate_to_pose
-   ros2 lifecycle get /bt_navigator
-   ```
-
-   Look for the intended map publisher, a changing or stationary valid transform,
-   an action server of type `nav2_msgs/action/NavigateToPose`, and an active navigator.
-   If your graph uses a namespace, use its actual names in the checks and pass
-   `--action /your_namespace/navigate_to_pose` to the service. In RViz confirm the
-   robot pose and laser returns line up with the saved map. The map-only recipe in
-   `slam_map.txt` disables Cartographer TF publication and is insufficient on its own.
-
-4. **Preview the pin coordinates.** Copy the two ROS-side scripts from the Mac to
-   the machine running Nav2. Replace `USER@NAV_HOST` with its SSH login. If the ROS
-   environment is inside a container, copy or mount both files inside that container.
-
-   ```bash
-   scp dogzilla_navigation.py lidar_map_publisher.py USER@NAV_HOST:~/
-   ```
-
-   On that host, in its sourced ROS environment, start:
-
-   ```bash
-   python3 ~/dogzilla_navigation.py
-   ```
-
-   The service needs Python OpenCV and NumPy as well as the ROS packages above.
-   It serves the fixed map and receives the confirmations on loopback. The default
-   map subscription requests transient-local durability to receive a saved map
-   immediately. For a continuously published volatile map, use `--volatile-map`.
-   Use `--bounds XMIN YMIN XMAX YMAX` or `--resolution METERS_PER_PIXEL` here to
-   change the viewport. The same service handles both projection and conversion.
-
-5. **Connect from the Mac.** Keep this SSH session open. The SSH endpoint must
-   reach the service at its loopback address. For a container, use host networking
-   on Linux or tunnel to a shell in the same network namespace.
-
-   ```bash
-   ssh -o ExitOnForwardFailure=yes -N \
-     -L 127.0.0.1:18765:127.0.0.1:8765 USER@NAV_HOST
-   ```
-
-   From the DogCast checkout in another Mac terminal:
-
-   ```bash
-   .venv/bin/python finger_cursor.py --navigation-url http://127.0.0.1:18765
-   ```
-
-   This uses the Mac webcam. For the dog camera, keep its existing port-18080 tunnel
-   and web video server running and add
-   `--camera-url 'http://127.0.0.1:18080/stream?topic=/usb_cam/image_raw&type=mjpeg&qos_profile=sensor_data'`.
-   Navigation mode obtains its own map from the service. The demo PNG has no surveyed
-   relationship to the robot’s map frame and supports visual pinning only.
-
-6. **Check a known location.** While the camera sees the markers, dwell on known
-   free floor for two seconds and give a thumbs-up. Both terminals print the ROS
-   frame and coordinates in meters. Compare a recognizable point with RViz's
-   Publish Point tool (`ros2 topic echo /clicked_point`). With the default bounds
-   and resolution, the 400 × 300 map's center (200, 150) is (0, 0) m.
-   Moving 20 map pixels right adds 1 m to X. Moving 20 pixels up adds 1 m to Y.
-   Preview sends zero motion goals.
-
-7. **Execute a route.** Quit the Mac UI, restart the ROS service with
-   `python3 ~/dogzilla_navigation.py --execute`, and relaunch the same Mac command.
-   A restart creates a new map session. Select one nearby free point first and
-   confirm. Then try several. A thumbs-up queues only newly pinned locations in
-   placement order. The service sends one stamped goal in the occupancy grid's frame
-   at a time, with final yaw 0 (facing the map's positive X axis). It sends the next
-   only after Nav2 reports success. A rejected, aborted or canceled goal ends the route.
-
-   The Mac's green pins acknowledge a queued batch in live mode or a validated batch
-   in preview. Read the service terminal for Nav2 acceptance, completion, or failure.
-   If a route is busy, confirm the new blue pins again after it ends. If a receipt
-   is lost, thumbs-up retries the same batch ID. Thumbs-down clears the displayed
-   pins. Clearing pins, closing the UI or disconnecting SSH can leave a goal active.
-   To cancel on a robot dedicated to this session, run the following in a sourced
-   terminal. It requests cancellation of **all active goals on that action server**.
-   Check the returned goals and the service terminal for cancellation (status 5).
-
-   ```bash
-   ros2 service call /navigate_to_pose/_action/cancel_goal action_msgs/srv/CancelGoal '{}'
-   ```
+```bash
+ros2 service call /get_trajectory_states cartographer_ros_msgs/srv/GetTrajectoryStates '{}'
+ros2 service call /finish_trajectory cartographer_ros_msgs/srv/FinishTrajectory '{trajectory_id: 0}'
+ros2 service call /write_state cartographer_ros_msgs/srv/WriteState "{filename: '/tmp/dogcast.pbstream'}"
+ros2 run cartographer_ros cartographer_pbstream_to_ros_map \
+  -pbstream_filename=/tmp/dogcast.pbstream -map_filestem=/tmp/dogcast -resolution=0.05
+```
 
 Start a fresh navigation service and Mac session whenever you replace the underlying
 map or reset its coordinate frame. Pin coordinates use the outer-edge convention in
@@ -237,7 +157,7 @@ map or reset its coordinate frame. Pin coordinates use the outer-edge convention
 The service checks the whole batch against rendered cells with occupancy below 20% before queueing.
 Nav2 evaluates footprint clearance and path feasibility.
 
-The hardware and launch commands follow Yahboom's Pi 5
+For the vendor setup, see Yahboom's Pi 5
 [mapping guide](https://github.com/YahboomTechnology/DOGZILLA/blob/main/14.Lidar%20course/Robot%20dog%20mapping.pdf)
 and [navigation guide](https://github.com/YahboomTechnology/DOGZILLA/blob/main/14.Lidar%20course/Robot%20Dog%20Navigation.pdf).
 The action interface is documented in the [Nav2 Humble API](https://api.nav2.org/actions/humble/navigatetopose.html).

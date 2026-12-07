@@ -10,14 +10,15 @@ DEFAULT_BOUNDS = (-10, -7.5, 10, 7.5)
 DEFAULT_RESOLUTION = 0.05
 
 
-def render_grid(grid, bounds, resolution):
-    info = grid.info
-    cells = np.asarray(grid.data, dtype=np.int16).reshape(info.height, info.width)
-    pixels = np.where(cells < 0, 170, 255 - cells * 255 // 100).astype(np.uint8)
+def grid_yaw(orientation):
+    q = orientation
+    return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y**2 + q.z**2))
+
+
+def render_cells(pixels, info, bounds, resolution, fill):
     xmin, ymin, xmax, ymax = bounds
     pose = info.origin
-    q = pose.orientation
-    yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y**2 + q.z**2))
+    yaw = grid_yaw(pose.orientation)
     # ROS rows increase northward in an unrotated grid. Image rows increase downward.
     scale = info.resolution / resolution
     c, s = scale * math.cos(yaw), scale * math.sin(yaw)
@@ -27,7 +28,14 @@ def render_grid(grid, bounds, resolution):
     transform = np.array([[c, -s, x + (c - s) / 2 - 0.5],
                           [-s, -c, y - (s + c) / 2 - 0.5]])
     size = (math.ceil((xmax - xmin) / resolution), math.ceil((ymax - ymin) / resolution))
-    return cv2.warpAffine(pixels, transform, size, flags=cv2.INTER_NEAREST, borderValue=170)
+    return cv2.warpAffine(pixels, transform, size, flags=cv2.INTER_NEAREST, borderValue=fill)
+
+
+def render_grid(grid, bounds, resolution):
+    info = grid.info
+    cells = np.asarray(grid.data, dtype=np.int16).reshape(info.height, info.width)
+    pixels = np.where(cells < 0, 170, 255 - cells * 255 // 100).astype(np.uint8)
+    return render_cells(pixels, info, bounds, resolution, fill=170)
 
 
 def main():

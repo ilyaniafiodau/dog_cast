@@ -8,8 +8,19 @@ def _d(a, b):
     return math.hypot(a.x - b.x, a.y - b.y)
 
 
-def classify(lm):
-    """Return one gesture name for a list of 21 normalized landmarks."""
+def straight_finger(world, pip):
+    """Use the 3D joints when the finger points along the camera's line of sight."""
+    adjacent = (world[pip - 1], world[pip], world[pip + 1], world[pip + 2])
+    segments = [(b.x - a.x, b.y - a.y, b.z - a.z) for a, b in zip(adjacent, adjacent[1:])]
+    for a, b in zip(segments, segments[1:]):
+        lengths = math.hypot(*a) * math.hypot(*b)
+        if lengths <= 1e-10 or sum(x * y for x, y in zip(a, b)) < 0.80 * lengths:
+            return False
+    return True
+
+
+def classify(lm, world=None):
+    """Classify a hand, using world landmarks as a fallback for a foreshortened point."""
     wrist = lm[0]
     size = _d(wrist, lm[9]) or 1e-6  # wrist -> middle-finger knuckle
 
@@ -20,7 +31,8 @@ def classify(lm):
                                   extended(16, 14), extended(20, 18))
     if index and not (middle or ring or pinky):
         return POINT
-    if not (index or middle or ring or pinky):
+    curled = not (index or middle or ring or pinky)
+    if curled:
         tip, joint, index_knuckle = lm[4], lm[3], lm[5]
         thumb_extended = (_d(tip, lm[17]) > 1.1 * _d(joint, lm[17])
                           and _d(tip, index_knuckle) > 0.5 * size)
@@ -30,8 +42,10 @@ def classify(lm):
             if (tip.y - joint.y > abs(tip.x - joint.x)
                     and tip.y > index_knuckle.y and tip.y > wrist.y + 0.8 * size):
                 return THUMBS_DOWN
-        return FIST
-    return NONE
+    if world and straight_finger(world, 6) and not any(
+            straight_finger(world, pip) for pip in (10, 14, 18)):
+        return POINT
+    return FIST if curled else NONE
 
 
 class GestureTracker:

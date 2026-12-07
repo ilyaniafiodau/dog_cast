@@ -85,19 +85,81 @@ class ProjectedMap:
         method = cv2.INTER_AREA if w < self.w else cv2.INTER_NEAREST
         cv2.resize(image, (w, h), dst=area, interpolation=method)
 
-    def locate(self, frame):
-        """Transform camera pixel -> map pixel, or None unless 3+ of the markers are visible."""
+    def locate(self, frame, reference=None):
+        """Recover the map, or verify its previous geometry with two visible tags."""
         seen = _marker_corners(frame, self.marker_pts)
-        if len(seen) < 3:
-            return None
-        # ponytail: plain homography, no lens undistortion; calibrate the camera if pins
-        # drift near the image edges.
-        H, _ = cv2.findHomography(np.concatenate(list(seen.values())),
-                                  np.concatenate([self.marker_pts[i] for i in seen]))
-        return None if H is None else self.to_map @ H
+        inlier_radius = max(3.0, frame.shape[1] * 0.006)
+        if len(seen) >= 3:
+            # Fit in camera pixels so the outlier threshold tracks the observed marker edges.
+            canvas = np.concatenate([self.marker_pts[i] for i in seen])
+            camera = np.concatenate(list(seen.values()))
+            H, inliers = cv2.findHomography(canvas, camera, cv2.RANSAC, inlier_radius)
+            if H is not None and np.count_nonzero(inliers.reshape(-1, 4).sum(axis=1) >= 3) >= 3:
+                try:
+                    return self.to_map @ np.linalg.inv(H)
+                except np.linalg.LinAlgError:
+                    pass
+
+        # A partially covered projection can confirm the old transform without fitting a new one.
+        if reference is not None and len(seen) >= 2:
+            map_to_camera = np.linalg.inv(reference) @ self.to_map
+            agreeing = 0
+            for marker_id, observed in seen.items():
+                expected = warp(map_to_camera, self.marker_pts[marker_id])
+                errors = np.linalg.norm(expected - observed, axis=1)
+                agreeing += np.count_nonzero(errors <= inlier_radius) >= 3
+            if agreeing >= 2:
+                return reference
+        return None
 
     def inside(self, uv):
         return 0 <= uv[0] < self.w and 0 <= uv[1] < self.h
+
+
+class StableCalibration:
+    """Smooth small marker variations and require three agreeing frames for a large change."""
+
+    def __init__(self, width, height):
+        self.map_corners = np.float32([(0, 0), (width, 0), (width, height), (0, height)])
+        self.reset()
+
+    def reset(self):
+        self.transform = self.corners = self.candidate = None
+        self.agreement = 0
+
+    @staticmethod
+    def within_shift(a, b, tolerance):
+        return np.linalg.norm(a - b, axis=1).max() <= tolerance
+
+    def update(self, found, width):
+        """Return whether this frame tracked the map and whether the geometry changed."""
+        if found is None:
+            self.agreement = 0
+            return False, False
+        try:
+            corners = warp(np.linalg.inv(found), self.map_corners).astype(np.float32)
+        except np.linalg.LinAlgError:
+            self.agreement = 0
+            return False, False
+        if not np.isfinite(corners).all() or not cv2.isContourConvex(corners):
+            self.agreement = 0
+            return False, False
+
+        tolerance = width * 0.025
+        changed = self.corners is None or not self.within_shift(self.corners, corners, tolerance)
+        if changed and self.corners is not None:
+            if self.agreement and self.within_shift(self.candidate, corners, tolerance):
+                self.agreement += 1
+            else:
+                self.candidate, self.agreement = corners, 1
+            if self.agreement < 3:
+                return False, False
+
+        smoothed = corners if changed else 0.65 * self.corners + 0.35 * corners
+        self.corners = smoothed
+        self.transform = cv2.getPerspectiveTransform(smoothed, self.map_corners)
+        self.agreement = 0
+        return True, changed
 
 
 def _selfcheck():
@@ -116,8 +178,12 @@ def _selfcheck():
     assert worst_error(frame) < 1, "map points recovered to within a map pixel"
     frame[300:, :300] = 0  # a hand hides the bottom-left marker
     assert worst_error(frame) < 1, "still works with three markers"
+    reference = pm.locate(frame)
     frame[:, :300] = 0  # ... and the top-left one
-    assert pm.locate(frame) is None, "two markers are not enough"
+    assert pm.locate(frame) is None, "two markers cannot initialize calibration"
+    assert pm.locate(frame, reference) is reference, "two matching markers can verify calibration"
+    moved = cv2.warpAffine(frame, np.float32([[1, 0, 25], [0, 1, 0]]), (640, 480))
+    assert pm.locate(moved, reference) is None, "two displaced markers cannot verify calibration"
     print("projected_map self-check ok")
 
 
